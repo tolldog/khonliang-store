@@ -1,9 +1,7 @@
 """Tests for the SQLite-backed local artifact store.
 
-Covers schema initialization, the ``create()`` write path, all
-seven read operations against the same data, and edge cases the
-bus's implementation already handles (size cap, regex grep,
-line-range excerpts, list filters / limit caps).
+Covers schema initialization, writes, all seven reads against the same
+data, and edge cases such as size caps, grep, excerpts, and filters.
 
 Each test gets its own temp DB so they're isolation-safe.
 """
@@ -48,8 +46,7 @@ async def test_create_returns_metadata_with_generated_id(backend):
     assert meta["kind"] == "note"
     assert meta["title"] == "hello"
     assert meta["id"].startswith("art_")
-    # Wire compatibility with the bus: size_bytes counts UTF-8
-    # bytes; sha256 is the hex digest of those same bytes.
+    # Both size_bytes and sha256 describe the original UTF-8 bytes.
     assert meta["size_bytes"] == 8
     assert meta["sha256"] == (
         # sha256("hi there"), computed once at test-write time so
@@ -322,9 +319,8 @@ async def test_list_metadata_bool_not_conflated_with_int(backend):
 @pytest.mark.asyncio
 async def test_list_metadata_null_matches_json_null(backend):
     """A ``None`` filter must match a stored JSON null — and ONLY a
-    JSON null, not a missing member. This keeps the SQLite backend in
-    parity with the bus-side ``metadata_matches``; ``json_extract = NULL``
-    would never match, so the predicate uses ``json_type = 'null'``.
+    JSON null, not a missing member. ``json_extract = NULL`` never
+    matches, so the predicate uses ``json_type = 'null'``.
     """
     await backend.create(
         kind="r", title="HasNull", content="x", metadata={"opt": None},
@@ -799,22 +795,3 @@ async def test_close_is_idempotent(tmp_path):
     await store.close()
     await store.close()  # second call must be a no-op
 
-
-# -- ABC create() default -----------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_bus_backed_backend_rejects_create():
-    """``BusBackedArtifactStore`` inherits the ABC's default
-    create() which raises NotImplementedError. The error message
-    names the backend so operators can diagnose a misconfigured
-    deployment ("backend=bus, but agent_create called").
-    """
-    from store.artifacts import BusBackedArtifactStore
-
-    backend = BusBackedArtifactStore("http://bus.example")
-    try:
-        with pytest.raises(NotImplementedError, match="BusBackedArtifactStore"):
-            await backend.create(kind="note", title="t", content="c")
-    finally:
-        await backend.close()

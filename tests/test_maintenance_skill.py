@@ -10,16 +10,14 @@ from khonliang_bus import BaseAgent
 from khonliang_bus.testing import AgentTestHarness
 
 from store.agent import StoreAgent
-from store.composite import CompositeArtifactBackend
 
 
 pytestmark = pytest.mark.asyncio
 
 
-def make_store(tmp_path, *, enforce=False, interval=None, backend="local"):
+def make_store(tmp_path, *, enforce=False, interval=None):
     config = tmp_path / "config.yaml"
     config.write_text(
-        f"artifacts:\n  backend: {backend}\n"
         f"lifecycle:\n  enforce: {str(enforce).lower()}\n"
         + (f"  schedule_seconds: {interval}\n" if interval is not None else "")
         + "  rules:\n    tool_result: {class: transient}\n",
@@ -30,11 +28,10 @@ def make_store(tmp_path, *, enforce=False, interval=None, backend="local"):
 
 @pytest.mark.parametrize("enforce", [False, True])
 async def test_maintenance_report_and_sweep_use_configured_policy(tmp_path, enforce):
-    harness = make_store(tmp_path, enforce=enforce, backend="composite")
+    harness = make_store(tmp_path, enforce=enforce)
     agent = harness.agent
     try:
-        assert isinstance(agent._backend, CompositeArtifactBackend)
-        local = agent._backend.local
+        local = agent._backend
         args = {"kind": "tool_result", "title": "Out", "content": "body", "ttl": "2000-01-01T00:00:00Z"}
         expired_args = {**args, "idempotency_key": "recent-key"}
         expired = (await harness.call("artifact_create", expired_args))["id"]
@@ -115,7 +112,7 @@ async def test_schedule_runs_report_or_enforced_sweep(tmp_path, monkeypatch, enf
         await agent.shutdown()
 
 
-async def test_schedule_defaults_off_and_read_only_store_cannot_maintain(tmp_path, monkeypatch):
+async def test_schedule_defaults_off(tmp_path, monkeypatch):
     harness = make_store(tmp_path)
     async def no_maintenance(agent):
         assert agent._maintenance_task is None
@@ -123,13 +120,6 @@ async def test_schedule_defaults_off_and_read_only_store_cannot_maintain(tmp_pat
     monkeypatch.setattr(BaseAgent, "start", no_maintenance)
     try:
         await harness.agent.start()
-    finally:
-        await harness.agent.shutdown()
-
-    harness = make_store(tmp_path, backend="bus", interval=1)
-    try:
-        await harness.agent.start()
-        assert (await harness.call("store_maintenance", {}))["error"]["code"] == "unavailable"
     finally:
         await harness.agent.shutdown()
 
