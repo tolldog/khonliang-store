@@ -69,10 +69,10 @@ async def test_create_preserves_caller_supplied_id(backend):
 @pytest.mark.asyncio
 async def test_create_rejects_missing_kind_or_title(backend):
     assert (await backend.create(kind="", title="t", content="c")) == {
-        "error": "kind is required"
+        "error": {"code": "invalid", "message": "kind is required"}
     }
     assert (await backend.create(kind="note", title="", content="c")) == {
-        "error": "title is required"
+        "error": {"code": "invalid", "message": "title is required"}
     }
 
 
@@ -80,8 +80,8 @@ async def test_create_rejects_missing_kind_or_title(backend):
 async def test_create_rejects_oversized_content(backend):
     big = "a" * (MAX_ARTIFACT_BYTES + 1)
     result = await backend.create(kind="note", title="t", content=big)
-    assert "error" in result
-    assert "exceeds maximum size" in result["error"]
+    assert result["error"]["code"] == "capacity"
+    assert "exceeds maximum size" in result["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -92,20 +92,17 @@ async def test_create_rejects_duplicate_id(backend):
     second = await backend.create(
         kind="note", title="t", content="c", artifact_id="art_dup",
     )
-    assert "error" in second
-    assert "duplicate" in second["error"]
+    assert second["error"]["code"] == "conflict"
+    assert "duplicate" in second["error"]["message"]
 
 
 @pytest.mark.asyncio
 async def test_duplicate_id_failure_doesnt_lock_subsequent_writes(backend):
-    """The IntegrityError from a duplicate-id INSERT must trigger
-    a rollback; otherwise sqlite3's implicit transaction stays
-    aborted and the next write fails with "cannot operate on an
-    aborted transaction" (or the DB stays locked under WAL).
-    """
+    """A conflict must roll back the transaction before another write."""
     await backend.create(kind="note", title="A", content="x", artifact_id="art_x")
     err = await backend.create(kind="note", title="B", content="y", artifact_id="art_x")
-    assert "error" in err
+    assert err["error"]["code"] == "conflict"
+    assert (await backend.get("art_x"))["text"] == "x"
     # Subsequent unrelated write must succeed — proves the
     # transaction was rolled back rather than left in the failed
     # state.
@@ -138,8 +135,8 @@ async def test_create_rejects_non_json_serializable_metadata(backend):
         kind="note", title="t", content="c",
         metadata={"when": datetime.datetime.now()},
     )
-    assert "error" in result
-    assert "JSON-serializable" in result["error"]
+    assert result["error"]["code"] == "invalid"
+    assert "JSON-serializable" in result["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -156,8 +153,8 @@ async def test_create_rejects_circular_reference_metadata(backend):
     result = await backend.create(
         kind="note", title="t", content="c", metadata=cycle,
     )
-    assert "error" in result
-    assert "JSON-serializable" in result["error"]
+    assert result["error"]["code"] == "invalid"
+    assert "JSON-serializable" in result["error"]["message"]
 
 
 # -- metadata -----------------------------------------------------------------
