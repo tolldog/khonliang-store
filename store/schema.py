@@ -52,7 +52,22 @@ _IDEMPOTENCY = (
     )""",
     "CREATE INDEX idx_artifact_idempotency_created_at ON artifact_idempotency(created_at)",
 )
-_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY)
+_HOLD_LEASES = (
+    "ALTER TABLE artifact_holds ADD COLUMN expires_at REAL",
+    """CREATE INDEX idx_artifact_holds_expiry ON artifact_holds(expires_at, artifact_id, holder)
+       WHERE expires_at IS NOT NULL""",
+    "DROP TRIGGER artifacts_prevent_held_delete",
+    """CREATE TRIGGER artifacts_prevent_held_delete
+       BEFORE DELETE ON artifacts
+       WHEN EXISTS (
+           SELECT 1 FROM artifact_holds WHERE artifact_id = OLD.id
+             AND (expires_at IS NULL OR expires_at > (
+                 strftime('%s', 'now') + substr(strftime('%f', 'now'), 3)
+             ))
+       )
+       BEGIN SELECT RAISE(ABORT, 'artifact is held'); END""",
+)
+_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

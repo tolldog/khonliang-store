@@ -54,7 +54,18 @@ def _expiry(rule: RetentionRule, created: float, ttl: float | None) -> tuple[flo
 
 def build_plan(conn: sqlite3.Connection, policy: LifecyclePolicy, now: float) -> SweepPlan:
     plan = SweepPlan()
-    plan.holds = dict(conn.execute("SELECT artifact_id, COUNT(*) FROM artifact_holds GROUP BY artifact_id"))
+    plan.holds = dict(conn.execute(
+        """SELECT artifact_id, COUNT(*) FROM artifact_holds
+           WHERE expires_at IS NULL OR expires_at > ? GROUP BY artifact_id""", (now,),
+    ))
+    for artifact_id, holder, expires_at in conn.execute(
+        """SELECT artifact_id, holder, expires_at FROM artifact_holds
+           WHERE expires_at <= ? ORDER BY expires_at, artifact_id, holder""", (now,),
+    ):
+        plan.candidates.append({
+            "id": artifact_id, "kind": "artifact_hold", "holder": holder, "action": "expire_hold",
+            "reason": "expired_hold_lease", "expires_at": expires_at, "size_bytes": 0,
+        })
     for artifact_id, refs_json in conn.execute(
         "SELECT id, source_artifacts FROM artifacts WHERE source_artifacts <> '[]' ORDER BY id"
     ):
@@ -142,7 +153,12 @@ def apply_plan(conn: sqlite3.Connection, plan: SweepPlan, now: float) -> None:
     keys = iter(plan.idempotency_keys)
     for candidate in plan.candidates:
         action = candidate["action"]
-        if action == "expire_reservation":
+        if action == "expire_hold":
+            changed = conn.execute(
+                "DELETE FROM artifact_holds WHERE artifact_id = ? AND holder = ?",
+                (candidate["id"], candidate["holder"]),
+            )
+        elif action == "expire_reservation":
             changed = conn.execute("DELETE FROM artifact_reservations WHERE artifact_id = ?", (candidate["id"],))
         elif action == "prune_idempotency_key":
             changed = conn.execute("DELETE FROM artifact_idempotency WHERE key = ?", (next(keys),))
@@ -150,11 +166,14 @@ def apply_plan(conn: sqlite3.Connection, plan: SweepPlan, now: float) -> None:
             changed = conn.execute("DELETE FROM artifacts WHERE id = ?", (candidate["id"],))
         if changed.rowcount != 1:
             raise sqlite3.IntegrityError("sweep candidate disappeared before deletion")
+        details = {key: candidate[key] for key in ("kind", "expires_at", "size_bytes")}
+        if action == "expire_hold":
+            details["holder"] = candidate["holder"]
         conn.execute(
             """INSERT INTO store_events (at, artifact_id, action, reason, actor, details_json)
                VALUES (?, ?, ?, ?, 'store-primary', ?)""",
             (
                 now, candidate["id"], candidate["action"], candidate["reason"],
-                json.dumps({key: candidate[key] for key in ("kind", "expires_at", "size_bytes")}),
+                json.dumps(details),
             ),
         )

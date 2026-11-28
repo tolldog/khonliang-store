@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import threading
 import time
@@ -224,7 +225,7 @@ class LocalArtifactStore(ArtifactBackend):
         artifact_id: str = "",
         ttl: Optional[str] = None,
         idempotency_key: str | None = None,
-        hold: dict[str, str] | None = None,
+        hold: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a new artifact without modifying any existing binding."""
         if not kind or not title:
@@ -263,7 +264,7 @@ class LocalArtifactStore(ArtifactBackend):
         self, artifact_id: str, kind: str, title: str, content: str, producer: str,
         session_id: str, trace_id: str, content_type: str, metadata: dict[str, Any] | None,
         sources: list[str] | None, ttl: str | None, idempotency_key: str | None,
-        hold: dict[str, str] | None,
+        hold: dict[str, Any] | None,
     ) -> dict[str, Any]:
         hold = self._normalize_hold(hold)
         size, sha = _content_digest(_utf8(content))
@@ -403,13 +404,13 @@ class LocalArtifactStore(ArtifactBackend):
     async def commit(
         self, artifact_id: str, content: str, *, title: str | None = None,
         metadata: dict[str, Any] | None = None,
-        hold: dict[str, str] | None = None,
+        hold: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await self._run_authority(self._sync_commit, artifact_id, content, title, metadata, hold)
 
     def _sync_commit(
         self, artifact_id: str, content: str, title: str | None,
-        metadata: dict[str, Any] | None, hold: dict[str, str] | None,
+        metadata: dict[str, Any] | None, hold: dict[str, Any] | None,
     ) -> dict[str, Any]:
         hold = self._normalize_hold(hold)
         size, sha = _content_digest(_utf8(content))
@@ -457,8 +458,10 @@ class LocalArtifactStore(ArtifactBackend):
                    {"hold": hold} if hold is not None else {})
         return result
 
-    async def hold(self, artifact_id: str, holder: str, reason: str) -> dict[str, Any]:
-        return await self._run_authority(self._sync_holds, artifact_id, holder, reason)
+    async def hold(
+        self, artifact_id: str, holder: str, reason: str, *, lease_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(self._sync_holds, artifact_id, holder, reason, lease_seconds)
 
     async def release(self, artifact_id: str, holder: str) -> dict[str, Any]:
         return await self._run_authority(self._sync_holds, artifact_id, holder, None)
@@ -466,7 +469,7 @@ class LocalArtifactStore(ArtifactBackend):
     async def holds(self, artifact_id: str) -> dict[str, Any]:
         return await self._run_authority(self._sync_holds, artifact_id, None, None)
 
-    def _sync_holds(self, artifact_id, holder, reason) -> dict[str, Any]:
+    def _sync_holds(self, artifact_id, holder, reason, lease_seconds=None) -> dict[str, Any]:
         if holder is None:
             with self._lock:
                 return self._read_holds(self._connect(), artifact_id)
@@ -479,38 +482,69 @@ class LocalArtifactStore(ArtifactBackend):
             else:
                 if not _artifact_exists(conn, artifact_id):
                     raise _AuthorityError("not_found", "artifact not found")
-                self._put_hold(conn, artifact_id, holder, reason)
+                self._put_hold(conn, artifact_id, holder, reason, self._lease_seconds(lease_seconds))
             return self._read_holds(conn, artifact_id)
 
     @staticmethod
-    def _put_hold(conn: sqlite3.Connection, artifact_id: str, holder: str, reason: str) -> None:
+    def _put_hold(
+        conn: sqlite3.Connection, artifact_id: str, holder: str, reason: str,
+        lease_seconds: float | None = None,
+    ) -> None:
+        now = time.time()
+        expires_at = None if lease_seconds is None else now + lease_seconds
         conn.execute(
-            """INSERT INTO artifact_holds VALUES (?, ?, ?, ?)
-               ON CONFLICT(artifact_id, holder) DO UPDATE SET reason = excluded.reason
-               WHERE artifact_holds.reason <> excluded.reason""",
-            (artifact_id, holder, reason, time.time()),
+            """INSERT INTO artifact_holds(artifact_id, holder, reason, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(artifact_id, holder) DO UPDATE SET reason = excluded.reason,
+                   expires_at = CASE
+                       WHEN artifact_holds.expires_at IS NULL OR excluded.expires_at IS NULL THEN NULL
+                       ELSE max(artifact_holds.expires_at, excluded.expires_at)
+                   END""",
+            (artifact_id, holder, reason, now, expires_at),
         )
 
     @staticmethod
-    def _normalize_hold(hold: Any) -> dict[str, str] | None:
+    def _lease_seconds(value: Any) -> float | None:
+        if value is None:
+            return None
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError("lease_seconds must be a positive finite number")
+        try:
+            return float(value)
+        except OverflowError as exc:
+            raise ValueError("lease_seconds must be a positive finite number") from exc
+
+    @classmethod
+    def _normalize_hold(cls, hold: Any) -> dict[str, Any] | None:
         if hold is None:
             return None
-        if not isinstance(hold, dict) or hold.keys() != {"holder", "reason"} or any(
-            not isinstance(value, str) or not value.strip() for value in hold.values()
+        if (
+            not isinstance(hold, dict) or hold.keys() - {"holder", "reason", "lease_seconds"}
+            or any(not isinstance(hold.get(field), str) or not hold[field].strip() for field in ("holder", "reason"))
         ):
             raise ValueError("hold must contain nonempty string holder and reason")
-        return hold
+        duration = cls._lease_seconds(hold.get("lease_seconds"))
+        return (
+            {"holder": hold["holder"], "reason": hold["reason"]} if duration is None
+            else {**hold, "lease_seconds": duration}
+        )
 
     @staticmethod
     def _read_holds(conn, artifact_id) -> dict[str, Any]:
         if not _artifact_exists(conn, artifact_id):
             raise _AuthorityError("not_found", "artifact not found")
         rows = conn.execute(
-            """SELECT holder, reason, created_at FROM artifact_holds
-               WHERE artifact_id = ? ORDER BY holder""",
-            (artifact_id,),
+            """SELECT holder, reason, created_at, expires_at FROM artifact_holds
+               WHERE artifact_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY holder""",
+            (artifact_id, time.time()),
         )
-        return {"id": artifact_id, "holds": [dict(row) for row in rows]}
+        holds = []
+        for row in rows:
+            entry = dict(row)
+            if entry["expires_at"] is None:
+                del entry["expires_at"]
+            holds.append(entry)
+        return {"id": artifact_id, "holds": holds}
 
     async def distill(
         self, artifact_id: str, *, mode: str = "brief", purpose: str = "",

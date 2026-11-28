@@ -29,7 +29,7 @@ CREATE TABLE artifacts (
     retention_class TEXT
 );
 CREATE TABLE artifact_holds (
-    artifact_id TEXT, holder TEXT, reason TEXT, created_at REAL,
+    artifact_id TEXT, holder TEXT, reason TEXT, created_at REAL, expires_at REAL,
     PRIMARY KEY (artifact_id, holder)
 );
 CREATE TABLE artifact_reservations (
@@ -68,7 +68,10 @@ def _reservation(conn, id_, expires_at):
 
 
 def _hold(conn, id_, holder="reviewer"):
-    conn.execute("INSERT INTO artifact_holds VALUES (?, ?, 'saved', ?)", (id_, holder, _NOW - 60))
+    conn.execute(
+        "INSERT INTO artifact_holds(artifact_id, holder, reason, created_at) VALUES (?, ?, 'saved', ?)",
+        (id_, holder, _NOW - 60),
+    )
 
 
 def _policy(*, enforce=False):
