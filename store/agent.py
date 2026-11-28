@@ -89,7 +89,7 @@ def _build_backend(*, config_path: str, bus_url: str) -> ArtifactBackend:
     and so the agent process surfaces a clear log line about
     which backend is in use at startup.
     """
-    cfg = _read_artifacts_config(config_path)
+    cfg = _read_config_section(config_path, "artifacts")
     backend_value = _str_or_none(cfg, "backend", config_path)
     backend_kind = (backend_value or "bus").strip().lower()
     if backend_kind == "local":
@@ -138,14 +138,10 @@ def _str_or_none(cfg: dict[str, Any], key: str, config_path: str) -> Optional[st
     return None
 
 
-def _read_artifacts_config(config_path: str) -> dict[str, Any]:
-    """Return the ``artifacts`` mapping from the YAML config, or {}.
+def _read_config_section(config_path: str, section: str) -> dict[str, Any]:
+    """Return a config mapping or {} for a missing or invalid section.
 
-    Missing file or missing ``artifacts`` section both yield an
-    empty dict so the default backend kicks in. Config errors are
-    logged at WARNING and treated as "use defaults" — the agent
-    starting up successfully is more valuable than a hard crash on
-    a typo.
+    File errors are logged at WARNING and treated as "use defaults".
     """
     if not config_path:
         return {}
@@ -162,8 +158,8 @@ def _read_artifacts_config(config_path: str) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
-    artifacts = data.get("artifacts")
-    return artifacts if isinstance(artifacts, dict) else {}
+    value = data.get(section)
+    return value if isinstance(value, dict) else {}
 
 
 def _resolve_db_path(db_path: Optional[str], config_path: str) -> str:
@@ -244,6 +240,14 @@ class StoreAgent(BaseAgent):
             config_path=self.config_path,
             bus_url=self.bus_url,
         )
+        viewer_host = _read_config_section(self.config_path, "viewer").get("host")
+        if viewer_host is not None and not isinstance(viewer_host, str):
+            logger.warning(
+                "invalid viewer.host in %s — expected string; using loopback",
+                self.config_path,
+            )
+            viewer_host = None
+        self._viewer_host: Optional[str] = viewer_host
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).
@@ -890,7 +894,7 @@ class StoreAgent(BaseAgent):
         try:
             result = await loop.run_in_executor(
                 None,
-                lambda: viewer_display(prepared, layout=layout),
+                lambda: viewer_display(prepared, layout=layout, host=self._viewer_host),
             )
         except Exception as exc:  # noqa: BLE001
             return {"error": f"viewer display failed: {exc}"}

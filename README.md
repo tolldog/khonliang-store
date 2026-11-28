@@ -128,6 +128,13 @@ python -m store.agent uninstall --id store-primary --bus http://localhost:8788 -
 Copy `config.example.yaml` to `config.yaml` and edit for your local
 bus URL. The config file is git-ignored.
 
+`display` starts the viewer on `127.0.0.1` at an ephemeral port.
+For a remote browser, either forward that port over SSH or set
+`viewer.host` in the store config to a private LAN or VPN interface
+address and restart the agent. The viewer serves plain HTTP without
+authentication; don't expose it to the public internet or share
+session URLs beyond their intended audience.
+
 ## Development
 
 ```bash

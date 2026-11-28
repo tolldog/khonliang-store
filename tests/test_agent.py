@@ -190,6 +190,7 @@ async def test_display_handler_returns_url_session_and_tab_ids(harness, backend)
     })
     assert "error" not in result
     assert result["session_id"]
+    assert result["url"].startswith("http://127.0.0.1:")
     assert result["url"].endswith(f"/view/{result['session_id']}")
     assert len(result["tab_ids"]) == 1
     # Display routes through the backend in-process — no bus
@@ -204,6 +205,40 @@ async def test_display_handler_returns_url_session_and_tab_ids(harness, backend)
     assert kwargs["id"] == "art_aaa"
     assert kwargs["offset"] == 0
     assert kwargs["max_chars"] >= 1_000_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "expected_bind", "expected_url_host"),
+    [
+        ("192.0.2.10", "192.0.2.10", "192.0.2.10"),
+        ("0.0.0.0", "0.0.0.0", "viewer.test"),
+        ("false", "127.0.0.1", "127.0.0.1"),
+    ],
+)
+async def test_display_handler_honors_configured_viewer_host(
+    tmp_path, monkeypatch, configured, expected_bind, expected_url_host
+):
+    config = tmp_path / "config.yaml"
+    config.write_text(f"viewer:\n  host: {configured}\n")
+    harness = AgentTestHarness(StoreAgent, config_path=str(config))
+    previous = harness.agent.set_backend(FakeBackend({"text": "artifact"}))
+    http_server = viewer_server.ThreadingHTTPServer
+    binds = []
+
+    def bind_locally(address, handler):
+        binds.append(address)
+        return http_server(("127.0.0.1", address[1]), handler)
+
+    monkeypatch.setattr(viewer_server, "ThreadingHTTPServer", bind_locally)
+    monkeypatch.setattr(viewer_server, "_resolve_external_host", lambda: "viewer.test")
+    try:
+        result = await harness.call("display", {"artifacts": ["art_aaa"]})
+        assert binds == [(expected_bind, 0)]
+        assert result["url"].startswith(f"http://{expected_url_host}:")
+    finally:
+        await previous.close()
+        await harness.agent.shutdown()
 
 
 @pytest.mark.asyncio

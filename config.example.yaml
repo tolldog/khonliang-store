@@ -25,3 +25,10 @@ artifacts:
   # Relative paths resolve against the directory containing this
   # config file. Default: store_artifacts.db next to the config.
   # db_path: data/store_artifacts.db
+
+# The artifact viewer listens on 127.0.0.1 by default. For remote
+# browsers, explicitly set a private LAN or VPN interface address.
+# The viewer uses plain HTTP and has no authentication; do not expose
+# it publicly.
+# viewer:
+#   host: 192.168.1.10
