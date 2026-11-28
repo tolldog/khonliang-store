@@ -25,3 +25,21 @@ artifacts:
   # Relative paths resolve against the directory containing this
   # config file. Default: store_artifacts.db next to the config.
   # db_path: data/store_artifacts.db
+
+# Audit the plan and reconcile holds before enabling sweeps on existing rows.
+# Rules use case-sensitive globs; the first matching rule wins. Unmatched
+# kinds and artifacts already classified durable are never swept.
+# A row's absolute TTL overrides ttl_seconds; max_age_seconds is a separate cap.
+lifecycle:
+  enforce: false
+  schedule_seconds: 0  # Off at 0; otherwise report at this interval, or sweep when enforce is true.
+  idempotency_ttl_seconds: 86400  # Minimum 24 hours, even if an artifact is deleted sooner.
+  rules:
+    tool_result: {class: transient, ttl_seconds: 604800}
+    async_request_result: {class: transient, ttl_seconds: 604800}
+    pytest_output: {class: transient, ttl_seconds: 1209600}
+    staged_payload: {class: transient, ttl_seconds: 604800}
+    dispatcher.match_decision: {class: transient, ttl_seconds: 604800}
+    dispatcher.caller_estimate_mismatch: {class: transient, ttl_seconds: 604800}
+    distillation: {class: cache, max_age_seconds: 2592000}
+    researcher_distillation: {class: cache, max_age_seconds: 7776000}

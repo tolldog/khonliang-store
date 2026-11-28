@@ -19,22 +19,29 @@ when the backend swaps.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import math
 import sqlite3
 import threading
+import time
 import uuid
 
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import regex
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 
 logger = logging.getLogger(__name__)
 
-from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult
+from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult, artifact_error
+from store.lifecycle import LifecyclePolicy, run_maintenance
+from store.schema import CREATED_AT_ORDER_KEY, migrate
 
 
 # Match the bus's caps so artifacts written via the local skill
@@ -48,6 +55,14 @@ MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB
 MAX_GREP_MATCHES = 100
 MAX_GREP_CONTEXT_LINES = 50
 MAX_HEAD_TAIL_LINES = 1000
+_RESERVATION_TTL_SECONDS = 3600
+_DISTILLER_VERSION = "v1"
+_DISTILLATION_KIND = "distillation"
+# Preserve the historical producer so imported Bus cache records keep hitting.
+_DISTILLATION_PRODUCER = "bus"
+_MAX_CACHE_TTL_SECONDS = 365 * 24 * 3600
+_TTL_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
+_SQLITE_ISO_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
 
 # ReDoS guard rail for ``grep``. The caller supplies the pattern, so a
 # pathological regex (``(a+)+$``) over an adversarial line can wedge the
@@ -102,8 +117,35 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_kind ON artifacts(kind);
 CREATE INDEX IF NOT EXISTS idx_artifacts_producer ON artifacts(producer);
-CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at);
 """
+
+_METADATA_COLUMNS = """id, kind, title, producer, session_id, trace_id,
+    content_type, size_bytes, sha256, metadata, source_artifacts, created_at, ttl, extra"""
+
+
+class _AuthorityError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class _Artifact:
+    id: str
+    content: str | bytes
+    size_bytes: int
+    sha256: str
+    kind: str
+    title: str
+    producer: str = ""
+    session_id: str = ""
+    trace_id: str = ""
+    content_type: str = "text/plain"
+    metadata: str = "{}"
+    source_artifacts: str = "[]"
+    extra: str = "{}"
+    ttl: str | None = None
+    created_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,9 +180,13 @@ class LocalArtifactStore(ArtifactBackend):
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
             conn = sqlite3.connect(self._db_path, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.executescript(_SCHEMA)
-            conn.commit()
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.executescript(_SCHEMA)
+                migrate(conn)
+            except BaseException:
+                conn.close()
+                raise
             self._conn = conn
         return self._conn
 
@@ -149,6 +195,18 @@ class LocalArtifactStore(ArtifactBackend):
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    async def maintenance(
+        self, policy: LifecyclePolicy, action: str, dry_run: bool,
+    ) -> dict[str, Any]:
+        return await self._run_authority(self._sync_maintenance, policy, action, dry_run)
+
+    def _sync_maintenance(
+        self, policy: LifecyclePolicy, action: str, dry_run: bool,
+    ) -> dict[str, Any]:
+        with self._lock:
+            # The sweeper manages its own transaction and needs an idle connection.
+            return run_maintenance(self._connect(), policy, time.time(), action, dry_run)
 
     # -- ArtifactBackend writes ------------------------------------------
 
@@ -166,117 +224,407 @@ class LocalArtifactStore(ArtifactBackend):
         source_artifacts: Optional[list[str]] = None,
         artifact_id: str = "",
         ttl: Optional[str] = None,
+        idempotency_key: str | None = None,
+        hold: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Insert a new artifact and return its metadata.
-
-        Returns ``{"error": ...}`` on validation failures rather
-        than raising — the skill handler passes the envelope
-        straight through to the bus client, which expects a dict.
-        """
-        if not kind:
-            return {"error": "kind is required"}
-        if not title:
-            return {"error": "title is required"}
-        raw = content.encode("utf-8")
-        if len(raw) > MAX_ARTIFACT_BYTES:
-            return {
-                "error": (
-                    f"content exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
-                )
-            }
-        new_id = artifact_id or f"art_{uuid.uuid4().hex[:12]}"
-        sha = hashlib.sha256(raw).hexdigest()
-        try:
-            meta_json = json.dumps(metadata or {}, sort_keys=True)
-            sources_json = json.dumps(source_artifacts or [], sort_keys=True)
-        except (TypeError, ValueError) as exc:
-            # ``metadata`` is annotated as ``dict[str, Any]`` but
-            # callers can supply non-JSON-serializable values
-            # (datetime / bytes / set raise TypeError) or
-            # circular references (raise ValueError). Catch both
-            # here so the handler surfaces a clean error envelope
-            # instead of letting either exception bubble up and
-            # fail the skill call.
-            logger.warning(
-                "rejecting non-JSON-serializable metadata/source_artifacts: %s: %s",
-                type(exc).__name__, exc,
-            )
-            return {
-                "error": "metadata and source_artifacts must be JSON-serializable",
-            }
-        return await asyncio.to_thread(
-            self._sync_create,
-            new_id, kind, title, producer, session_id, trace_id,
-            content_type, len(raw), sha, meta_json, sources_json, content, ttl,
+        """Insert a new artifact without modifying any existing binding."""
+        if not kind or not title:
+            return artifact_error("invalid", "kind is required" if not kind else "title is required")
+        return await self._run_authority(
+            self._sync_create, artifact_id, kind, title, content, producer,
+            session_id, trace_id, content_type, metadata, source_artifacts, ttl, idempotency_key,
+            hold,
         )
 
-    def _sync_create(
-        self,
-        artifact_id: str, kind: str, title: str, producer: str,
-        session_id: str, trace_id: str, content_type: str,
-        size_bytes: int, sha: str, metadata_json: str,
-        sources_json: str, content: str, ttl: Optional[str],
+    async def _run_authority(
+        self, operation: Callable[..., dict[str, Any]], *args: Any,
     ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(operation, *args)
+        except _AuthorityError as exc:
+            return artifact_error(exc.code, str(exc))
+        except (ValueError, TypeError) as exc:
+            return artifact_error("invalid", str(exc))
+        except sqlite3.Error as exc:
+            self._store_error_envelope(operation.__name__, exc)
+            code = "capacity" if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_FULL else "unavailable"
+            return artifact_error(code, "local store error")
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Connection]:
+        # Serialize checks and writes even if a second Store process or
+        # maintenance connection opens the DB.
         with self._lock:
             conn = self._connect()
-            try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                yield conn
+
+    def _sync_create(
+        self, artifact_id: str, kind: str, title: str, content: str, producer: str,
+        session_id: str, trace_id: str, content_type: str, metadata: dict[str, Any] | None,
+        sources: list[str] | None, ttl: str | None, idempotency_key: str | None,
+        hold: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        hold = self._normalize_hold(hold)
+        size, sha = _content_digest(_utf8(content))
+        metadata_json = _json_field(metadata if metadata is not None else {}, dict, "metadata")
+        sources_json = _json_field(sources if sources is not None else [], list, "source_artifacts")
+        artifact = _Artifact(
+            artifact_id, content, size, sha, kind, title, producer, session_id,
+            trace_id, content_type, metadata_json, sources_json, ttl=ttl,
+        )
+        key = _retry_key(producer, idempotency_key)
+        digest = ""
+        if key is not None:
+            fields = _metadata_fields(artifact)
+            if hold is not None:
+                fields["hold"] = hold
+            digest = _request_hash("create", fields)
+        with self._write_transaction() as conn:
+            if key is not None and (old := _retry_binding(conn, key, digest)) is not None:
+                existing = conn.execute(
+                    f"SELECT {_METADATA_COLUMNS} FROM artifacts WHERE id = ?", (old["artifact_id"],),
+                ).fetchone()
+                if existing is not None:
+                    if hold is not None:
+                        self._put_hold(conn, old["artifact_id"], **hold)
+                    return _row_to_dict(existing)
+                if hold is not None:
+                    raise _AuthorityError("not_found", "cannot attach a hold to a retired artifact")
+                # Keys may outlive their payloads. Reconstruct the original
+                # create response from this identical retry, not a new row.
+                return _row_to_dict(_metadata_fields(replace(
+                    artifact, id=old["artifact_id"], created_at=_iso_at(old["created_at"]),
+                )))
+            if artifact_id and _id_taken(conn, artifact_id):
+                raise _AuthorityError("conflict", "duplicate artifact id")
+            artifact = replace(artifact, id=artifact_id or _allocate_id(conn))
+            if key is not None:
+                now = time.time()
+                artifact = replace(artifact, created_at=_iso_at(now))
+                _remember_request(conn, key, producer, artifact.id, digest, now)
+            result = _insert_artifact(conn, artifact)
+            if hold is not None:
+                self._put_hold(conn, artifact.id, **hold)
+            return result
+
+    async def import_rows(
+        self, rows: list[Any], *, dry_run: bool, nonce: str,
+    ) -> dict[str, Any]:
+        """Import a batch already authenticated by the Store skill."""
+        return await self._run_authority(self._sync_import, rows, dry_run, nonce)
+
+    def _sync_import(self, rows: list[Any], dry_run: bool, nonce: str) -> dict[str, Any]:
+        results = []
+        with self._write_transaction() as conn:
+            if conn.execute(
+                "SELECT 1 FROM store_events WHERE action = 'import_request' AND reason = ?",
+                (nonce,),
+            ).fetchone():
+                raise _AuthorityError("invalid", "operator import nonce already used")
+            now = time.time()
+            _event(conn, now, None, "import_request", nonce, "operator", {"dry_run": dry_run})
+            # A dry run exercises decisions against earlier rows in this
+            # batch without retaining any newly inserted artifact.
+            preview: dict[str, _Artifact] = {}
+            for item in rows:
+                artifact_id = item.get("id") if isinstance(item, dict) else None
+                if not isinstance(artifact_id, str):
+                    artifact_id = ""
+                else:
+                    try:
+                        artifact_id.encode("utf-8")
+                    except UnicodeEncodeError:
+                        artifact_id = ""
+                try:
+                    artifact = _import_artifact(item)
+                    existing = conn.execute(
+                        f"SELECT {_METADATA_COLUMNS}, content FROM artifacts WHERE id = ?",
+                        (artifact.id,),
+                    ).fetchone()
+                    if existing is not None:
+                        outcome = _compare_import(artifact, dict(existing))
+                    elif artifact.id in preview:
+                        outcome = _compare_import(artifact, vars(preview[artifact.id]))
+                    elif _id_taken(conn, artifact.id):
+                        raise _AuthorityError("conflict", "artifact id is reserved or retired")
+                    else:
+                        if dry_run:
+                            preview[artifact.id] = artifact
+                        else:
+                            _insert_artifact(conn, artifact)
+                            _verify_import(conn, artifact)
+                        outcome = {"status": "imported"}
+                except (ValueError, TypeError) as exc:
+                    outcome = {
+                        "status": "conflict",
+                        **artifact_error(getattr(exc, "code", "invalid"), str(exc)),
+                    }
+                result = {"id": artifact_id, **outcome}
+                _event(conn, now, artifact_id, "import", outcome["status"], "operator", {
+                    "dry_run": dry_run,
+                    **{key: value for key, value in outcome.items() if key != "status"},
+                })
+                results.append(result)
+        return {"rows": results}
+
+    async def reserve(
+        self, kind: str, producer: str, session_id: str, ttl: int | None = None,
+        *, idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(
+            self._sync_reserve, kind, producer, session_id, ttl, idempotency_key,
+        )
+
+    def _sync_reserve(
+        self, kind: str, producer: str, session_id: str, ttl: int | None,
+        idempotency_key: str | None,
+    ) -> dict[str, Any]:
+        if not kind or kind == _DISTILLATION_KIND:
+            raise ValueError("kind is required and must not be 'distillation'")
+        seconds = _RESERVATION_TTL_SECONDS if ttl is None else ttl
+        if not isinstance(seconds, int) or isinstance(seconds, bool) or not 0 < seconds <= _MAX_CACHE_TTL_SECONDS:
+            raise ValueError("ttl must be a positive duration in seconds, at most 1 year")
+        key = _retry_key(producer, idempotency_key)
+        digest = _request_hash("reserve", [kind, producer, session_id, seconds]) if key is not None else ""
+        with self._write_transaction() as conn:
+            if key is not None and (old := _retry_binding(conn, key, digest)) is not None:
+                return {"id": old["artifact_id"]}
+            now = time.time()
+            artifact_id = _allocate_id(conn)
+            conn.execute(
+                "INSERT INTO artifact_reservations VALUES (?, ?, ?, ?, ?, ?)",
+                (artifact_id, kind, producer, session_id, now + seconds, now),
+            )
+            if key is not None:
+                _remember_request(conn, key, producer, artifact_id, digest, now)
+        return {"id": artifact_id}
+
+    async def commit(
+        self, artifact_id: str, content: str, *, title: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        hold: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(self._sync_commit, artifact_id, content, title, metadata, hold)
+
+    def _sync_commit(
+        self, artifact_id: str, content: str, title: str | None,
+        metadata: dict[str, Any] | None, hold: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        hold = self._normalize_hold(hold)
+        size, sha = _content_digest(_utf8(content))
+        metadata_json = _json_field(metadata if metadata is not None else {}, dict, "metadata")
+        result = {"id": artifact_id, "sha256": sha, "size": size}
+        with self._write_transaction() as conn:
+            reservation = conn.execute(
+                "SELECT * FROM artifact_reservations WHERE artifact_id = ?", (artifact_id,),
+            ).fetchone()
+            if reservation is None:
+                existing = conn.execute(
+                    """SELECT title, metadata, sha256, size_bytes, content,
+                           (SELECT details_json FROM store_events WHERE artifact_id = artifacts.id
+                               AND action = 'commit_reservation') AS commit_details
+                       FROM artifacts WHERE id = ?""",
+                    (artifact_id,),
+                ).fetchone()
+                if existing is None:
+                    raise _AuthorityError("not_found", "reservation not found")
+                if existing["commit_details"] is None:
+                    raise _AuthorityError("conflict", "artifact id is not bound to a reservation")
+                if (
+                    existing["sha256"] != sha or existing["size_bytes"] != size
+                    or existing["content"] != content
+                    or (title is not None and existing["title"] != title)
+                    or (metadata is not None and existing["metadata"] != metadata_json)
+                    or json.loads(existing["commit_details"]).get("hold") != hold
+                ):
+                    raise _AuthorityError("conflict", "artifact already committed with different content, metadata, or hold")
+                if hold is not None:
+                    self._put_hold(conn, artifact_id, **hold)
+                return result
+            now = time.time()
+            if reservation["expires_at"] <= now:
+                raise _AuthorityError("not_found", "reservation expired")
+            _insert_artifact(conn, _Artifact(
+                artifact_id, content, size, sha, reservation["kind"],
+                reservation["kind"] if title is None else title, reservation["producer"],
+                reservation["session_id"], metadata=metadata_json,
+            ))
+            if hold is not None:
+                self._put_hold(conn, artifact_id, **hold)
+            conn.execute("DELETE FROM artifact_reservations WHERE artifact_id = ?", (artifact_id,))
+            _event(conn, now, artifact_id, "commit_reservation", "committed", reservation["producer"],
+                   {"hold": hold} if hold is not None else {})
+        return result
+
+    async def hold(
+        self, artifact_id: str, holder: str, reason: str, *, lease_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(self._sync_holds, artifact_id, holder, reason, lease_seconds)
+
+    async def release(self, artifact_id: str, holder: str) -> dict[str, Any]:
+        return await self._run_authority(self._sync_holds, artifact_id, holder, None)
+
+    async def holds(self, artifact_id: str) -> dict[str, Any]:
+        return await self._run_authority(self._sync_holds, artifact_id, None, None)
+
+    def _sync_holds(self, artifact_id, holder, reason, lease_seconds=None) -> dict[str, Any]:
+        if holder is None:
+            with self._lock:
+                return self._read_holds(self._connect(), artifact_id)
+        with self._write_transaction() as conn:
+            if reason is None:
                 conn.execute(
-                    """
-                    INSERT INTO artifacts (
-                        id, kind, title, producer, session_id, trace_id,
-                        content_type, size_bytes, sha256, metadata,
-                        source_artifacts, content, ttl
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        artifact_id, kind, title, producer, session_id, trace_id,
-                        content_type, size_bytes, sha, metadata_json,
-                        sources_json, content, ttl,
-                    ),
+                    "DELETE FROM artifact_holds WHERE artifact_id = ? AND holder = ?",
+                    (artifact_id, holder),
                 )
-                conn.commit()
-            except sqlite3.IntegrityError as exc:
-                # Python's sqlite3 driver opens an implicit
-                # transaction for the INSERT; if the statement
-                # raises, the transaction is left "aborted" until
-                # we explicitly roll back. Skipping the rollback
-                # would leave subsequent writes failing with
-                # "cannot operate on an aborted transaction" and
-                # could keep the DB locked.
-                conn.rollback()
-                return {"error": f"duplicate artifact id: {exc}"}
-            except sqlite3.Error as exc:
-                # OperationalError (DB locked / disk I/O), DatabaseError
-                # (corruption), and other sqlite3.Error subclasses
-                # would otherwise propagate out of the skill
-                # handler as exceptions; the read-side methods
-                # all return ``{"error": ...}`` envelopes so the
-                # write side honors the same contract. Log the
-                # full exception under our logger for forensics
-                # — the envelope keeps to a stable string so
-                # internal-state details don't leak to bus
-                # clients.
-                conn.rollback()
-                logger.warning(
-                    "local store error during create: %s: %s",
-                    type(exc).__name__, exc, exc_info=True,
+            else:
+                if not _artifact_exists(conn, artifact_id):
+                    raise _AuthorityError("not_found", "artifact not found")
+                self._put_hold(conn, artifact_id, holder, reason, self._lease_seconds(lease_seconds))
+            return self._read_holds(conn, artifact_id)
+
+    @staticmethod
+    def _put_hold(
+        conn: sqlite3.Connection, artifact_id: str, holder: str, reason: str,
+        lease_seconds: float | None = None,
+    ) -> None:
+        now = time.time()
+        expires_at = None if lease_seconds is None else now + lease_seconds
+        conn.execute(
+            """INSERT INTO artifact_holds(artifact_id, holder, reason, created_at, expires_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(artifact_id, holder) DO UPDATE SET reason = excluded.reason,
+                   expires_at = CASE
+                       WHEN artifact_holds.expires_at IS NULL OR excluded.expires_at IS NULL THEN NULL
+                       ELSE max(artifact_holds.expires_at, excluded.expires_at)
+                   END""",
+            (artifact_id, holder, reason, now, expires_at),
+        )
+
+    @staticmethod
+    def _lease_seconds(value: Any) -> float | None:
+        if value is None:
+            return None
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError("lease_seconds must be a positive finite number")
+        try:
+            return float(value)
+        except OverflowError as exc:
+            raise ValueError("lease_seconds must be a positive finite number") from exc
+
+    @classmethod
+    def _normalize_hold(cls, hold: Any) -> dict[str, Any] | None:
+        if hold is None:
+            return None
+        if (
+            not isinstance(hold, dict) or hold.keys() - {"holder", "reason", "lease_seconds"}
+            or any(not isinstance(hold.get(field), str) or not hold[field].strip() for field in ("holder", "reason"))
+        ):
+            raise ValueError("hold must contain nonempty string holder and reason")
+        duration = cls._lease_seconds(hold.get("lease_seconds"))
+        return (
+            {"holder": hold["holder"], "reason": hold["reason"]} if duration is None
+            else {**hold, "lease_seconds": duration}
+        )
+
+    @staticmethod
+    def _read_holds(conn, artifact_id) -> dict[str, Any]:
+        if not _artifact_exists(conn, artifact_id):
+            raise _AuthorityError("not_found", "artifact not found")
+        rows = conn.execute(
+            """SELECT holder, reason, created_at, expires_at FROM artifact_holds
+               WHERE artifact_id = ? AND (expires_at IS NULL OR expires_at > ?) ORDER BY holder""",
+            (artifact_id, time.time()),
+        )
+        holds = []
+        for row in rows:
+            entry = dict(row)
+            if entry["expires_at"] is None:
+                del entry["expires_at"]
+            holds.append(entry)
+        return {"id": artifact_id, "holds": holds}
+
+    async def distill(
+        self, artifact_id: str, *, mode: str = "brief", purpose: str = "",
+        max_chars: int = 4000, cache: bool = True, cache_ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(
+            self._sync_distill, [artifact_id], mode, purpose, max_chars, cache, cache_ttl_seconds, False,
+        )
+
+    async def distill_many(
+        self, ids: list[str], *, mode: str = "brief", purpose: str = "",
+        max_chars: int = 8000, cache: bool | None = None, cache_ttl_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._run_authority(
+            self._sync_distill, ids, mode, purpose, max_chars,
+            cache_ttl_seconds is not None if cache is None else cache, cache_ttl_seconds, True,
+        )
+
+    def _sync_distill(self, ids, mode, purpose, max_chars, cache, cache_ttl_seconds, many):
+        if not ids:
+            raise ValueError("ids is required")
+        if cache_ttl_seconds is not None and (
+            isinstance(cache_ttl_seconds, bool) or not isinstance(cache_ttl_seconds, int)
+            or not 0 < cache_ttl_seconds <= _MAX_CACHE_TTL_SECONDS
+        ):
+            raise ValueError(f"cache_ttl_seconds must be a positive integer <= {_MAX_CACHE_TTL_SECONDS} (1 year)")
+        ref = {"source_artifacts": ids} if many else {"source_artifact": ids[0]}
+        sources_json = json.dumps(ids)
+        with self._write_transaction() as conn:
+            if cache:
+                for aid in ids:
+                    if not _artifact_exists(conn, aid):
+                        raise _AuthorityError("not_found", f"artifact not found: {aid}")
+                cached = _find_distillation(conn, ids[0], sources_json, mode, purpose, max_chars, many)
+                if cached is not None:
+                    meta = _row_to_dict(cached)
+                    digest = _as_text(meta.pop("content"))
+                    _increment_access(conn, [meta["id"]])
+                    return {**ref, "distilled_artifact": meta, "digest": digest}
+            sections = []
+            for aid in ids:
+                source = conn.execute(
+                    "SELECT title, kind, session_id, trace_id, content FROM artifacts WHERE id = ?", (aid,),
+                ).fetchone()
+                if source is None:
+                    raise _AuthorityError("not_found", f"artifact not found: {aid}")
+                digest = _distill_text(
+                    _as_text(source["content"]), mode=mode,
+                    purpose=f"{purpose} source={aid}" if many else purpose,
+                    max_chars=max(500, max_chars // len(ids)) if many else max_chars,
                 )
-                return {"error": "local store error"}
-        return self._sync_metadata(artifact_id) or {"error": "create succeeded but metadata read failed"}
+                if many:
+                    sections.append(f"# {source['title']} ({aid})\n{digest}")
+            if many:
+                digest = _bound_text("\n\n".join(sections), max_chars, truncated=False).text
+                title, session_id, trace_id = "Distillation of multiple artifacts", "", ""
+                metadata = {"purpose": purpose, "source_count": len(ids)}
+            else:
+                title = f"Distillation of {source['title']}"
+                session_id, trace_id = source["session_id"], source["trace_id"]
+                metadata = {"purpose": purpose, "source_kind": source["kind"]}
+            if not many or cache or cache_ttl_seconds is not None or mode != "brief":
+                metadata.update(mode=mode, max_chars=max_chars, distiller_version=_DISTILLER_VERSION)
+            ttl = None if cache_ttl_seconds is None else (
+                datetime.now(timezone.utc) + timedelta(seconds=cache_ttl_seconds)
+            ).strftime(_TTL_FORMAT)
+            size, sha = _content_digest(digest.encode("utf-8"))
+            meta = _insert_artifact(conn, _Artifact(
+                _allocate_id(conn), digest, size, sha, _DISTILLATION_KIND, title,
+                _DISTILLATION_PRODUCER, session_id, trace_id, metadata=json.dumps(metadata, sort_keys=True),
+                source_artifacts=sources_json, ttl=ttl,
+            ))
+            _increment_access(conn, ids)
+            return {**ref, "distilled_artifact": meta, "digest": digest}
 
     # -- ArtifactBackend reads -------------------------------------------
 
     @staticmethod
     def _store_error_envelope(op: str, exc: sqlite3.Error) -> dict[str, Any]:
-        """Stable error envelope for sqlite3 failures during reads.
-
-        Same shape and policy as the broader
-        ``_sync_create``-side handler: log the full exception
-        under our logger (``exc_info=True``) for forensics,
-        return a sanitized ``{"error": "local store error"}``
-        so internal-state details (table names, file paths)
-        don't leak through to bus clients.
-        """
+        """Log a SQLite failure without leaking details in the backend result."""
         logger.warning(
             "local store error during %s: %s: %s",
             op, type(exc).__name__, exc, exc_info=True,
@@ -294,12 +642,7 @@ class LocalArtifactStore(ArtifactBackend):
         with self._lock:
             conn = self._connect()
             row = conn.execute(
-                """
-                SELECT id, kind, title, producer, session_id, trace_id,
-                       content_type, size_bytes, sha256, metadata,
-                       source_artifacts, created_at, ttl
-                FROM artifacts WHERE id = ?
-                """,
+                f"SELECT {_METADATA_COLUMNS} FROM artifacts WHERE id = ?",
                 (artifact_id,),
             ).fetchone()
         return _row_to_dict(row) if row else None
@@ -410,11 +753,7 @@ class LocalArtifactStore(ArtifactBackend):
                     params.append(path)
                     params.append(value)
         if since is not None:
-            # ``created_at`` is stored as a zero-padded ISO-8601 UTC
-            # string (``strftime('%Y-%m-%dT%H:%M:%fZ', 'now')``), so a
-            # lexical ``>=`` against an identically-formatted cutoff
-            # is a correct chronological comparison.
-            clauses.append("created_at >= ?")
+            clauses.append(f"({CREATED_AT_ORDER_KEY}) >= ?")
             params.append(_epoch_to_iso(since))
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._lock:
@@ -427,11 +766,9 @@ class LocalArtifactStore(ArtifactBackend):
             # represent insertion order so it can't serve.
             rows = conn.execute(
                 f"""
-                SELECT id, kind, title, producer, session_id, trace_id,
-                       content_type, size_bytes, sha256, metadata,
-                       source_artifacts, created_at, ttl
+                SELECT {_METADATA_COLUMNS}
                 FROM artifacts {where}
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY ({CREATED_AT_ORDER_KEY}) DESC, rowid DESC
                 LIMIT ?
                 """,
                 (*params, clamped),
@@ -443,7 +780,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._sync_get, artifact_id, offset, max_chars
+                self._read_and_track, self._sync_get, artifact_id, offset, max_chars
             )
         except sqlite3.Error as exc:
             return self._store_error_envelope("get", exc)
@@ -466,7 +803,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._sync_head, artifact_id, lines, max_chars
+                self._read_and_track, self._sync_head, artifact_id, lines, max_chars
             )
         except sqlite3.Error as exc:
             return self._store_error_envelope("head", exc)
@@ -489,7 +826,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._sync_tail, artifact_id, lines, max_chars
+                self._read_and_track, self._sync_tail, artifact_id, lines, max_chars
             )
         except sqlite3.Error as exc:
             return self._store_error_envelope("tail", exc)
@@ -530,7 +867,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._sync_grep, artifact_id, pattern,
+                self._read_and_track, self._sync_grep, artifact_id, pattern,
                 context_lines, max_matches, max_chars,
             )
         except sqlite3.Error as exc:
@@ -631,7 +968,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                self._sync_excerpt, artifact_id, start_line, end_line, max_chars,
+                self._read_and_track, self._sync_excerpt, artifact_id, start_line, end_line, max_chars,
             )
         except sqlite3.Error as exc:
             return self._store_error_envelope("excerpt", exc)
@@ -669,6 +1006,23 @@ class LocalArtifactStore(ArtifactBackend):
 
     # -- internals --------------------------------------------------------
 
+    def _read_and_track(self, read, artifact_id: str, *args: Any) -> dict[str, Any]:
+        """Count successful body reads, not metadata, list, or failed grep.
+
+        One indexed update per read. Advisory accounting must not hide a
+        payload that was fetched successfully (e.g. on a full disk).
+        """
+        result = read(artifact_id, *args)
+        if "error" not in result:
+            try:
+                with self._lock:
+                    conn = self._connect()
+                    with conn:
+                        _increment_access(conn, [artifact_id])
+            except sqlite3.Error as exc:
+                self._store_error_envelope("access accounting", exc)
+        return result
+
     def _sync_content(self, artifact_id: str) -> str:
         with self._lock:
             conn = self._connect()
@@ -678,7 +1032,7 @@ class LocalArtifactStore(ArtifactBackend):
             ).fetchone()
         if row is None:
             raise KeyError(artifact_id)
-        return str(row["content"])
+        return _as_text(row["content"])
 
 
 # ---------------------------------------------------------------------------
@@ -686,9 +1040,249 @@ class LocalArtifactStore(ArtifactBackend):
 # ---------------------------------------------------------------------------
 
 
-def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+def _utf8(content: Any) -> bytes:
+    if not isinstance(content, str):
+        raise ValueError("content must be a string")
+    return content.encode("utf-8")
+
+
+def _as_text(content: str | bytes) -> str:
+    # Text readers can preview an imported binary artifact without altering
+    # the stored original bytes or the reported checksum.
+    return content if isinstance(content, str) else content.decode("utf-8", errors="replace")
+
+
+def _raw_bytes(content: str | bytes) -> bytes:
+    return content.encode("utf-8") if isinstance(content, str) else content
+
+
+def _content_digest(raw: bytes, *, capped: bool = True) -> tuple[int, str]:
+    if capped and len(raw) > MAX_ARTIFACT_BYTES:
+        raise _AuthorityError("capacity", f"content exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes")
+    return len(raw), hashlib.sha256(raw).hexdigest()
+
+
+def _json_field(value: Any, shape: type, name: str) -> str:
+    if not isinstance(value, shape):
+        raise ValueError(f"{name} must be {'an object' if shape is dict else 'an array'}")
+    try:
+        return json.dumps(value, sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be JSON-serializable") from exc
+
+
+def _retry_key(producer: str, key: str | None) -> str | None:
+    if key is None:
+        return None
+    if not isinstance(key, str) or len(key) > 128:
+        raise ValueError("idempotency_key must be a string of at most 128 characters")
+    # JSON array encoding is injective, even with punctuation in either value.
+    return json.dumps([producer, key], separators=(",", ":"))
+
+
+def _request_hash(operation: str, fields: Any) -> str:
+    return hashlib.sha256(json.dumps([operation, fields], sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def _retry_binding(conn, key: str, digest: str) -> sqlite3.Row | None:
+    row = conn.execute(
+        "SELECT artifact_id, request_sha256, created_at FROM artifact_idempotency WHERE key = ?", (key,),
+    ).fetchone()
+    if row is not None and row["request_sha256"] != digest:
+        raise _AuthorityError("conflict", "idempotency key reused for a different request")
+    return row
+
+
+def _remember_request(conn, key, producer, artifact_id, digest, now) -> None:
+    conn.execute(
+        "INSERT INTO artifact_idempotency VALUES (?, ?, ?, ?, ?)",
+        (key, producer, artifact_id, digest, now),
+    )
+
+
+def _iso_at(instant: float) -> str:
+    return datetime.fromtimestamp(instant, timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _metadata_fields(artifact: _Artifact) -> dict[str, Any]:
+    return {key: value for key, value in vars(artifact).items() if key != "content"}
+
+
+def _verify_import(conn, artifact: _Artifact) -> None:
+    row = conn.execute(
+        "SELECT CAST(content AS BLOB), size_bytes, sha256 FROM artifacts WHERE id = ?", (artifact.id,),
+    ).fetchone()
+    expected = artifact.size_bytes, artifact.sha256
+    if row is None or (row[1], row[2]) != expected or _content_digest(row[0], capped=False) != expected:
+        # A stored payload that fails read-back verification must roll back
+        # the batch; it is not an input row conflict.
+        raise sqlite3.DatabaseError("import verification failed")
+
+
+def _artifact_exists(conn, artifact_id: str) -> bool:
+    return conn.execute("SELECT 1 FROM artifacts WHERE id = ?", (artifact_id,)).fetchone() is not None
+
+
+def _id_taken(conn, artifact_id: str) -> bool:
+    return conn.execute(
+        """SELECT 1 FROM artifacts WHERE id = ?
+           UNION ALL SELECT 1 FROM artifact_reservations WHERE artifact_id = ?
+           UNION ALL SELECT 1 FROM store_events WHERE artifact_id = ?
+               AND action IN ('delete_artifact', 'expire_reservation')
+           LIMIT 1""",
+        (artifact_id, artifact_id, artifact_id),
+    ).fetchone() is not None
+
+
+def _allocate_id(conn) -> str:
+    while True:
+        artifact_id = f"art_{uuid.uuid4().hex[:12]}"
+        if not _id_taken(conn, artifact_id):
+            return artifact_id
+
+
+def _insert_artifact(conn, artifact: _Artifact) -> dict[str, Any]:
+    row = conn.execute(
+        f"""INSERT INTO artifacts (
+                id, content, size_bytes, sha256, kind, title, producer, session_id,
+                trace_id, content_type, metadata, source_artifacts, extra, ttl, created_at
+            ) VALUES (
+                :id, :content, :size_bytes, :sha256, :kind, :title, :producer, :session_id,
+                :trace_id, :content_type, :metadata, :source_artifacts, :extra, :ttl,
+                coalesce(:created_at, {_SQLITE_ISO_NOW})
+            ) RETURNING {_METADATA_COLUMNS}""",
+        vars(artifact),
+    ).fetchone()
+    return _row_to_dict(row)
+
+
+def _import_artifact(item: Any) -> _Artifact:
+    if not isinstance(item, dict):
+        raise ValueError("import row must be an object")
+    artifact_id = item.get("id")
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise ValueError("id must be a nonempty string")
+    if ("content" in item) == ("content_b64" in item):
+        raise ValueError("specify exactly one of content or content_b64")
+    if "content_b64" in item:
+        raw = base64.b64decode(_utf8(item["content_b64"]), validate=True)
+        try:
+            content = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            content = raw
+    else:
+        content = item["content"]
+        raw = _utf8(content)
+    size, sha = _content_digest(raw, capped=False)
+    if type(item.get("size")) is not int or item["size"] != size or item.get("sha256") != sha:
+        raise ValueError("sha256 or size does not match content")
+    fields = {
+        "kind": item.get("kind"), "title": item.get("title"),
+        "producer": item.get("producer", ""), "session_id": item.get("session_id", ""),
+        "trace_id": item.get("trace_id", ""), "content_type": item.get("content_type", "text/plain"),
+        "created_at": item.get("created_at"),
+    }
+    for name, value in fields.items():
+        if not isinstance(value, str):
+            raise ValueError(f"{name} must be a string")
+        value.encode("utf-8")  # Reject lone surrogates before binding to SQLite.
+    artifact_id.encode("utf-8")
+    ttl = item.get("ttl")
+    if ttl is not None:
+        _utf8(ttl)
+    return _Artifact(
+        artifact_id, content, size, sha, **fields, ttl=ttl,
+        metadata=_json_field(item.get("metadata", {}), dict, "metadata"),
+        source_artifacts=_json_field(item.get("source_artifacts", []), list, "source_artifacts"),
+        extra=_json_field(item.get("extra", {}), dict, "extra"),
+    )
+
+
+def _compare_import(artifact: _Artifact, existing: dict[str, Any]) -> dict[str, Any]:
+    if (
+        existing["sha256"] != artifact.sha256 or existing["size_bytes"] != artifact.size_bytes
+        or existing["content"] != artifact.content
+        and _raw_bytes(existing["content"]) != _raw_bytes(artifact.content)
+    ):
+        raise _AuthorityError("conflict", "artifact id already has different bytes or checksum")
+    differs = any(
+        existing[key] != value
+        for key, value in vars(artifact).items()
+        if key not in {"id", "sha256", "size_bytes", "content", "metadata", "source_artifacts", "extra"}
+    )
+    for key in ("metadata", "source_artifacts", "extra"):
+        try:
+            canonical = json.dumps(json.loads(existing[key]), sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            differs = True
+        else:
+            differs |= canonical != getattr(artifact, key)
+    return {"status": "identical", **({"identical_metadata_differs": True} if differs else {})}
+
+
+def _event(conn, at, artifact_id, action, reason, actor, details) -> None:
+    conn.execute(
+        """INSERT INTO store_events(at, artifact_id, action, reason, actor, details_json)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (at, artifact_id, action, reason, actor, json.dumps(details, sort_keys=True)),
+    )
+
+
+def _increment_access(conn, ids: list[str]) -> None:
+    now = time.time()
+    conn.executemany(
+        """UPDATE artifacts SET access_count = access_count + 1,
+           last_access_at = max(coalesce(last_access_at, ?), ?) WHERE id = ?""",
+        ((now, now, aid) for aid in ids),
+    )
+
+
+def _find_distillation(conn, first_id, sources_json, mode, purpose, max_chars, many):
+    source_predicate = (
+        "json(source_artifacts) = json(?) AND json_type(metadata, '$.source_count') = 'integer'"
+        if many else
+        "json_array_length(source_artifacts) = 1 AND json_type(metadata, '$.source_count') IS NULL"
+    )
+    return conn.execute(
+        f"""SELECT {_METADATA_COLUMNS}, content FROM artifacts
+            WHERE kind = 'distillation' AND producer = 'bus'
+              AND json_valid(metadata) AND json_valid(source_artifacts)
+              AND json_extract(source_artifacts, '$[0]') = ?
+              AND json_extract(metadata, '$.mode') = ?
+              AND json_extract(metadata, '$.purpose') = ?
+              AND json_extract(metadata, '$.max_chars') = ?
+              AND json_extract(metadata, '$.distiller_version') = ?
+              AND (ttl IS NULL OR ttl > ?) AND {source_predicate}
+            ORDER BY ({CREATED_AT_ORDER_KEY}) DESC, rowid DESC LIMIT 1""",
+        (first_id, mode, purpose, max_chars, _DISTILLER_VERSION,
+         datetime.now(timezone.utc).strftime(_TTL_FORMAT), *((sources_json,) if many else ())),
+    ).fetchone()
+
+
+def _distill_text(content: str, *, mode: str, purpose: str, max_chars: int) -> str:
+    """Bus v1 distiller, including its line counting and clipping semantics."""
+    lines = content.splitlines()
+    body = []
+    for line in lines:
+        if trimmed := line.rstrip():
+            body.append(trimmed)
+            if len(body) == 20:
+                break
+    header = [
+        f"mode: {mode or 'brief'}",
+        f"purpose: {purpose}" if purpose else "purpose: artifact distillation",
+        f"source_lines: {len(lines)}",
+        f"source_chars: {len(content)}",
+        "",
+    ]
+    return _bound_text(
+        "\n".join(header + (body or ["(artifact is empty)"])), max_chars, truncated=False,
+    ).text
+
+
+def _row_to_dict(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = dict(row)
-    for json_field in ("metadata", "source_artifacts"):
+    for json_field in ("metadata", "source_artifacts", "extra"):
         raw = out.get(json_field)
         if isinstance(raw, str):
             try:
@@ -702,7 +1296,9 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
                 # bytes are gone from the dict but the row is
                 # still readable via :meth:`_sync_content` for
                 # forensics.
-                out[json_field] = {} if json_field == "metadata" else []
+                out[json_field] = [] if json_field == "source_artifacts" else {}
+    if not out.get("extra"):
+        out.pop("extra", None)
     return out
 
 

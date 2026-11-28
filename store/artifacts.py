@@ -20,6 +20,8 @@ relationship; preserving that shape keeps Phase 2 self-contained.
 from __future__ import annotations
 
 import abc
+import hmac
+import json
 import logging
 import math
 from datetime import datetime, timezone
@@ -45,6 +47,50 @@ ListResult = Union[list[dict[str, Any]], dict[str, Any]]
 # many rows the bus-backed path can over-fetch when a client-side
 # ``metadata`` / ``since`` predicate is active — see ``list`` below.
 MAX_LIST_LIMIT = 100
+
+
+def artifact_error(code: str, message: str) -> dict[str, Any]:
+    """Wire error returned by Store skills."""
+    return {"error": {"code": code, "message": message}}
+
+
+def skill_artifact_result(result: dict[str, Any]) -> dict[str, Any]:
+    """Translate old backend errors at the skill boundary.
+
+    The composite's internal fallback still recognizes the old not-found
+    sentinel, as does the legacy Bus-backed viewer.
+    """
+    error = result.get("error")
+    if not isinstance(error, str):
+        return result
+    if error == "artifact not found":
+        code = "not_found"
+    elif error in {"bus returned HTTP 400", "bus returned HTTP 422"}:
+        code = "invalid"
+    elif error == "local store error" or error.startswith(("bus ", "BusBackedArtifactStore")):
+        code = "unavailable"
+    else:
+        code = "invalid"
+    return artifact_error(code, error)
+
+
+def operator_import_signature(
+    secret: str, rows: list[Any], dry_run: bool, timestamp: int, nonce: str,
+) -> str:
+    """Sign an artifact_import batch with the operator's environment secret.
+
+    Use ``int(time.time())`` and a fresh ``uuid.uuid4().hex`` as
+    ``operator_timestamp`` and ``operator_nonce``. Pass both values,
+    ``rows``, ``dry_run`` and the returned ``operator_signature`` to the
+    skill. Re-sign with a fresh nonce to retry a batch; never pass the
+    secret to the skill. Both Store and the operator source the secret from
+    ``KHONLIANG_STORE_IMPORT_SECRET`` in their own environments.
+    """
+    signed = json.dumps(
+        {"rows": rows, "dry_run": dry_run, "operator_timestamp": timestamp, "operator_nonce": nonce},
+        sort_keys=True, separators=(",", ":"), allow_nan=False,
+    )
+    return hmac.digest(secret.encode("utf-8"), signed.encode("utf-8"), "sha256").hex()
 
 
 # ---------------------------------------------------------------------------
