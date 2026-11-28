@@ -39,6 +39,7 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult, artifact_error
+from store.lifecycle import LifecyclePolicy, run_maintenance
 from store.schema import CREATED_AT_ORDER_KEY, migrate
 
 
@@ -193,6 +194,18 @@ class LocalArtifactStore(ArtifactBackend):
             if self._conn is not None:
                 self._conn.close()
                 self._conn = None
+
+    async def maintenance(
+        self, policy: LifecyclePolicy, action: str, dry_run: bool,
+    ) -> dict[str, Any]:
+        return await self._run_authority(self._sync_maintenance, policy, action, dry_run)
+
+    def _sync_maintenance(
+        self, policy: LifecyclePolicy, action: str, dry_run: bool,
+    ) -> dict[str, Any]:
+        with self._lock:
+            # The sweeper manages its own transaction and needs an idle connection.
+            return run_maintenance(self._connect(), policy, time.time(), action, dry_run)
 
     # -- ArtifactBackend writes ------------------------------------------
 
