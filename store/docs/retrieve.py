@@ -99,8 +99,7 @@ def project_scope(conn: sqlite3.Connection, project: str | None, *,
 def _version(conn: sqlite3.Connection, project: str, document_id: str | None,
              version_id: str | None) -> tuple[str, str, str, str | None]:
     row = conn.execute(
-        """SELECT d.document_id, v.version_id, v.tree_hash,
-                  CASE WHEN d.head_version_id = v.version_id THEN d.source_locator END
+        """SELECT d.document_id, v.version_id, v.tree_hash, v.source_locator
            FROM documents d JOIN doc_versions v
            ON v.document_id = d.document_id AND v.version_id = COALESCE(?, d.head_version_id)
            WHERE d.project = ? AND (? IS NULL OR d.document_id = ?)""",

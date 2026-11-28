@@ -77,10 +77,12 @@ _DOCUMENT_STORAGE = (
        WHERE source_locator IS NOT NULL""",
     """CREATE TABLE doc_versions (
         version_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(document_id),
-        tree_hash TEXT NOT NULL, raw_artifact_id TEXT REFERENCES artifacts(id), raw_sha256 TEXT NOT NULL,
-        extractor TEXT NOT NULL, extractor_version TEXT NOT NULL, created_at REAL NOT NULL
+        tree_hash TEXT NOT NULL, raw_artifact_id TEXT REFERENCES artifacts(id), raw_sha256 TEXT,
+        extractor TEXT NOT NULL, extractor_version TEXT NOT NULL, source_locator TEXT, created_at REAL NOT NULL
     )""",
-    "CREATE INDEX idx_doc_versions_document ON doc_versions(document_id)",
+    """CREATE UNIQUE INDEX idx_doc_versions_binding ON doc_versions (
+        document_id, tree_hash, coalesce(raw_sha256, ''), extractor, extractor_version, coalesce(source_locator, '')
+    )""",
     "CREATE INDEX idx_doc_versions_raw ON doc_versions(raw_artifact_id) WHERE raw_artifact_id IS NOT NULL",
     """CREATE TABLE blobs (
         body_hash TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), codec TEXT NOT NULL

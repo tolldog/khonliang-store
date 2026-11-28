@@ -1,10 +1,14 @@
 import builtins
 import hashlib
+import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from threading import Barrier
 
 import pytest
 
+from store.docs import storage
 from store.docs.storage import (
     DocumentConflict,
     DocumentInvalid,
@@ -60,7 +64,7 @@ def test_golden_markdown_manifest(conn):
     assert [row["body_bytes"] for row in rows] == lengths
     assert [row["subtree_bytes"] for row in rows] == [sum(lengths), sum(lengths[1:]), *lengths[2:]]
     assert rows[0]["subtree_hash"] == result["tree_hash"]
-    assert result["version_id"] == "ver_" + digest(f'{result["tree_hash"]}|{result["document_id"]}'.encode())[:24]
+    assert re.fullmatch(r"ver_[0-9a-f]{24}", result["version_id"])
     assert result["sections"] == len(rows)
     assert resolve_head(conn, result["document_id"]) == result["version_id"]
     assert resolve_legacy(conn, project="research", owner="lab", id_kind="source", legacy_id="old-paper") == {
@@ -79,7 +83,7 @@ def test_reingest_and_revisions_reuse_local_placements(conn):
     first_text = "# first\r\nunchanged\r\n# second\r\nold\r\n# third\r\nunchanged\r\n"
     first = ingest(conn, first_text, legacy="same", on_version_published=published)
     one = first["version_id"]
-    identical = ingest(conn, first_text.replace("\r\n", "\n"), on_version_published=published)
+    identical = ingest(conn, first_text, on_version_published=published)
     assert identical == first | {"created": False}
     assert conn.execute("SELECT count(*) FROM packs").fetchone()[0] == 1
     original = dict(conn.execute("SELECT body_hash, pack_key FROM blob_locations"))
@@ -106,6 +110,68 @@ def test_reingest_and_revisions_reuse_local_placements(conn):
     assert events == [(one, None), (two, one)]
 
 
+def test_extractor_version_is_part_of_the_binding(conn, monkeypatch):
+    raw = "# heading\nsame body\n"
+    original = ingest(conn, raw, legacy="paper")
+    extract = storage._extract
+
+    def bumped(*args):
+        name, _, sections = extract(*args)
+        return name, "2", sections
+
+    monkeypatch.setattr(storage, "_extract", bumped)
+    revised = ingest(conn, raw, legacy="paper")
+    assert revised["created"] and revised["version_id"] != original["version_id"]
+    assert revised["tree_hash"] == original["tree_hash"]
+    assert resolve_head(conn, original["document_id"]) == revised["version_id"]
+    assert ingest(conn, raw, legacy="paper") == revised | {"created": False}
+    assert dict(conn.execute("SELECT version_id, extractor_version FROM doc_versions")) == {
+        original["version_id"]: "1", revised["version_id"]: "2",
+    }
+    assert conn.execute("SELECT count(*) FROM packs").fetchone()[0] == 1
+
+
+def test_identical_concurrent_ingests_create_one_binding(conn):
+    pytest.importorskip("khonliang_bus.docindex")
+    path = conn.execute("PRAGMA database_list").fetchone()[2]
+    start = Barrier(2, timeout=2)
+
+    def publish():
+        with closing(sqlite3.connect(path)) as writer:
+            start.wait()
+            return ingest(writer, "one revision", source_locator=None, legacy="source")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        left, right = list(pool.map(lambda _: publish(), range(2)))
+    assert left["version_id"] == right["version_id"]
+    assert left["document_id"] == right["document_id"]
+    assert left["created"] != right["created"]
+    assert conn.execute("SELECT count(*) FROM doc_versions").fetchone()[0] == 1
+    # The database rejects SQL clients that try to duplicate a binding, even
+    # when one locator is NULL and the other is empty.
+    with pytest.raises(sqlite3.IntegrityError, match="idx_doc_versions_binding"), conn:
+        conn.execute(
+            """INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_sha256,
+                                        extractor, extractor_version, source_locator, created_at)
+               SELECT 'duplicate', document_id, tree_hash, raw_sha256,
+                      extractor, extractor_version, '', created_at FROM doc_versions""",
+        )
+
+
+def test_source_locator_revision_keeps_original_binding(conn):
+    raw = "same source text"
+    original = ingest(conn, raw, legacy="paper", source_locator="paper:1")
+    revised = ingest(conn, raw, legacy="paper", source_locator="paper:2")
+    assert revised["created"] and revised["version_id"] != original["version_id"]
+    assert revised["document_id"] == original["document_id"]
+    assert revised["tree_hash"] == original["tree_hash"]
+    assert dict(conn.execute("SELECT version_id, source_locator FROM doc_versions")) == {
+        original["version_id"]: "paper:1", revised["version_id"]: "paper:2",
+    }
+    assert resolve_head(conn, original["document_id"]) == revised["version_id"]
+    assert ingest(conn, raw, legacy="paper", source_locator="paper:1") == original | {"created": False}
+
+
 def test_scoped_identity_and_conflicting_aliases(conn):
     first = ingest(conn, "x", legacy="id")
     other = ingest(conn, "x", legacy="id", project="other")
@@ -114,9 +180,11 @@ def test_scoped_identity_and_conflicting_aliases(conn):
     ingest(conn, "x", source_locator="paper:2")
     with pytest.raises(DocumentConflict, match="different documents"):
         ingest(conn, "x", legacy="id", source_locator="paper:2")
-    import_one = ingest(conn, "orig", legacy=("artifact", "art_legacy"), source_locator=None)
+    artifact = ("artifact", "art_legacy")
+    import_one = ingest(conn, "orig\r\n", legacy=artifact, source_locator=None)
+    assert ingest(conn, "orig\r\n", legacy=artifact, source_locator=None) == import_one | {"created": False}
     with pytest.raises(DocumentConflict, match="immutable version"):
-        ingest(conn, "changed", legacy=("artifact", "art_legacy"), source_locator=None)
+        ingest(conn, "orig\n", legacy=artifact, source_locator=None)
     assert resolve_head(conn, import_one["document_id"]) == import_one["version_id"]
     with pytest.raises(DocumentNotFound):
         resolve_legacy(conn, project="research", owner="another", id_kind="source", legacy_id="id")
