@@ -118,3 +118,80 @@ async def test_real_storage_round_trip_and_pinned_citation(store_agent, tmp_path
     pinned = await store_agent.call("artifact_excerpt", cite)  # still verifies against v1
     assert "error" not in pinned, pinned
     assert "pins the exact version" in str(pinned)
+
+
+@pytest.mark.asyncio
+async def test_fresh_publication_reactivates_a_version_but_replay_does_not(store_agent, tmp_path):
+    text_a = "# State\nfirststate\n"
+    text_b = "# State\nsecondstate\n"
+    request_a = _create(text_a, "a")
+    request_a["hold"] = {"holder": "reader", "reason": "saved"}
+    a = await store_agent.call("artifact_create", request_a)
+    b = await store_agent.call("artifact_create", _create(text_b, "b"))
+    doc_id = a["document_id"]
+    ver_a, ver_b = a["version_id"], b["version_id"]
+    assert a["created"] is True and a["republished"] is False
+    assert b["document_id"] == doc_id and ver_a != ver_b
+
+    async def hits(query):
+        result = await store_agent.call("artifact_grep", {
+            "mode": "indexed", "document_id": doc_id, "query": query,
+        })
+        return [hit["handle"]["version_id"] for hit in result["hits"]]
+
+    with closing(sqlite3.connect(tmp_path / "artifacts.db")) as conn:
+        with conn:
+            conn.execute(
+                """CREATE TRIGGER reject_replay_hold BEFORE INSERT ON artifact_holds
+                   BEGIN SELECT RAISE(ABORT, 'replay attempted to create a hold'); END""",
+            )
+        assert await store_agent.call("artifact_create", request_a) == a
+        assert conn.execute("SELECT head_version_id FROM documents").fetchone() == (ver_b,)
+        assert await hits("secondstate") == [ver_b]
+        assert await hits("firststate") == []
+        assert conn.execute("SELECT count(*) FROM artifacts").fetchone() == (2,)
+        with conn:
+            conn.execute("DROP TRIGGER reject_replay_hold")
+
+        packs = conn.execute("SELECT pack_key, size FROM packs ORDER BY pack_key").fetchall()
+        fresh = await store_agent.call("artifact_create", _create(text_a, "fresh"))
+        assert fresh["document_id"] == doc_id and fresh["version_id"] == ver_a and fresh["id"] != a["id"]
+        assert fresh["created"] is False and fresh["republished"] is True
+        head = conn.execute("SELECT head_version_id, updated_at FROM documents").fetchone()
+        assert head[0] == ver_a
+        assert await hits("firststate") == [ver_a]
+        assert await hits("secondstate") == []
+        assert await store_agent.call("artifact_create", _create(text_a, "fresh")) == fresh
+
+        consecutive = await store_agent.call("artifact_create", _create(text_a, "consecutive"))
+        assert consecutive["version_id"] == ver_a and consecutive["created"] is False
+        assert consecutive["republished"] is False
+        assert conn.execute("SELECT head_version_id, updated_at FROM documents").fetchone() == head
+        assert conn.execute("SELECT pack_key, size FROM packs ORDER BY pack_key").fetchall() == packs
+        assert set(conn.execute("SELECT DISTINCT version_id, active FROM doc_search_rows")) == {
+            (ver_a, 1), (ver_b, 0),
+        }
+        a_artifacts = {a["id"], fresh["id"], consecutive["id"]}
+        assert {row[0] for row in conn.execute(
+            "SELECT raw_artifact_id FROM doc_version_sources WHERE version_id = ?", (ver_a,),
+        )} == a_artifacts
+        assert {row[0] for row in conn.execute(
+            "SELECT artifact_id FROM artifact_holds WHERE holder = ?", (f"store:doc-version:{ver_a}",),
+        )} == a_artifacts
+        assert conn.execute("SELECT raw_artifact_id FROM doc_versions WHERE version_id = ?", (ver_a,)).fetchone() == (
+            a["id"],
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="artifact is held"), conn:
+            conn.execute("DELETE FROM artifacts WHERE id = ?", (fresh["id"],))
+        with pytest.raises(sqlite3.IntegrityError, match="held by a document version"), conn:
+            conn.execute("DELETE FROM artifact_holds WHERE artifact_id = ?", (fresh["id"],))
+
+        await store_agent.call("artifact_create", _create(text_b, "restore-b"))
+        assert await store_agent.call("artifact_create", _create(text_a, "fresh")) == fresh
+        assert await hits("secondstate") == [ver_b]
+        assert await hits("firststate") == []
+        # Retiring a non-head version releases all its raw sources, not just the original.
+        with conn:
+            conn.execute("DELETE FROM doc_versions WHERE version_id = ?", (ver_a,))
+        assert conn.execute("SELECT 1 FROM doc_version_sources WHERE version_id = ?", (ver_a,)).fetchone() is None
+        assert conn.execute("SELECT 1 FROM artifact_holds WHERE holder = ?", (f"store:doc-version:{ver_a}",)).fetchone() is None
