@@ -14,7 +14,6 @@ from khonliang_bus.testing import AgentTestHarness
 
 from store.agent import StoreAgent
 from store.artifacts import operator_import_signature
-from store.composite import CompositeArtifactBackend
 from store.local_store import LocalArtifactStore, _SCHEMA
 from store.schema import _LIFECYCLE, _IDEMPOTENCY
 
@@ -26,14 +25,11 @@ _TIME = "2026-04-01 00:00:00"
 
 @pytest_asyncio.fixture
 async def authority(tmp_path):
-    local = LocalArtifactStore(str(tmp_path / "artifacts.db"))
-    harness = AgentTestHarness(StoreAgent)
-    fallback = harness.agent.set_backend(local)
+    harness = AgentTestHarness(StoreAgent, config_path=str(tmp_path / "config.yaml"))
     try:
-        yield harness, local
+        yield harness, harness.agent._backend
     finally:
         await harness.agent.shutdown()
-        await fallback.close()
 
 
 def import_row(artifact_id, text, **fields):
@@ -201,8 +197,6 @@ async def test_reserve_commit_idempotency_and_expiry(authority, monkeypatch):
 
 async def test_create_idempotency_scopes_producers_and_survives_payload_retirement(authority):
     harness, local = authority
-    fallback = LocalArtifactStore(":memory:")
-    harness.agent.set_backend(CompositeArtifactBackend(local=local, fallback=fallback))
     args = {"kind": "log", "title": "Log", "content": "original", "producer": "a", "idempotency_key": "key", "metadata": {"a": 1, "b": 2}}
     one = await harness.call("artifact_create", args)
     assert (await harness.call("artifact_create", {**args, "metadata": {"b": 2, "a": 1}})) == one
@@ -381,8 +375,12 @@ async def test_distill_bus_golden_cache_ttl_and_imported_identity(authority, mon
     assert miss["distilled_artifact"]["ttl"].endswith("Z")
     assert miss["distilled_artifact"]["metadata"] == cache["metadata"]
     assert await harness.call("artifact_distill", {**args, "cache_ttl_seconds": 120}) == miss
+    assert (await harness.call("artifact_distill", {**args, "cache": " YES "})) == miss
     forced = await harness.call("artifact_distill", {**args, "cache": False})
     assert forced["distilled_artifact"]["id"] != miss["distilled_artifact"]["id"]
+    assert (await harness.call("artifact_distill", {**args, "cache": 1})) == {
+        "error": {"code": "invalid", "message": "cache must be a boolean"}
+    }
     assert (await harness.call("artifact_distill", {**args, "cache_ttl_seconds": 0}))["error"]["code"] == "invalid"
     assert (await harness.call("artifact_create", {"kind": "distillation", "title": "spoof", "content": "x"}))["error"]["code"] == "invalid"
 

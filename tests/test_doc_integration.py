@@ -24,16 +24,13 @@ DOC_V2 = DOC_V1.replace("FTS5 ranks sections", "FTS5 ranks matching sections")
 async def store_agent(tmp_path):
     from khonliang_bus.testing import AgentTestHarness
     from store.agent import StoreAgent
-    from store.local_store import LocalArtifactStore
-
-    local = LocalArtifactStore(str(tmp_path / "artifacts.db"))
-    harness = AgentTestHarness(StoreAgent)
-    fallback = harness.agent.set_backend(local)
+    config = tmp_path / "config.yaml"
+    config.write_text("artifacts:\n  db_path: artifacts.db\n")
+    harness = AgentTestHarness(StoreAgent, config_path=str(config))
     try:
         yield harness
     finally:
         await harness.agent.shutdown()
-        await fallback.close()
 
 
 def _create(text, key):

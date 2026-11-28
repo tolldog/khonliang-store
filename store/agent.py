@@ -1,27 +1,4 @@
-"""Store agent — Phase 1 scaffold + Phase 2 reads + Phase 3 viewer.
-
-Phase 1 (``fr_store_4ea7d48b``) shipped the registered-but-empty
-shell: subclass of :class:`BaseAgent`, ``agent_type = "store"``,
-install/uninstall CLI matching the developer and reviewer pattern.
-Phase 3 (``fr_store_d22556bb``) added the first real skill,
-``display(artifacts)``, which lazily starts an HTTP viewer in a
-worker thread and returns a URL the caller can open in a browser.
-Phase 2 (``fr_store_08c1c6b2``) adds the artifact read surface:
-``artifact_get``, ``artifact_list``, ``artifact_metadata``,
-``artifact_head``, ``artifact_tail``, ``artifact_grep``,
-``artifact_excerpt``, all routed through an
-:class:`ArtifactBackend` that today proxies to the bus's REST
-surface. Phase 4 will swap in a SQLite-backed local backend
-without touching the skill surface or the viewer.
-
-Current skill surface:
-    - ``health_check`` — inherited from :class:`BaseAgent`.
-    - ``display(artifacts, layout='tabs')`` — lazy-start viewer,
-      register tabs, return ``{url, session_id, tab_ids}``.
-    - ``artifact_get``, ``artifact_list``, ``artifact_metadata``,
-      ``artifact_head``, ``artifact_tail``, ``artifact_grep``,
-      ``artifact_excerpt`` — bus-backed reads, response shape
-      mirrors what bus emits today.
+"""Bus-native agent for local artifact storage, indexed documents, and viewing.
 
 Usage::
 
@@ -52,105 +29,30 @@ from typing import Any, Optional, Tuple
 import yaml
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
-from store.artifacts import (
-    ArtifactBackend, BusBackedArtifactStore, artifact_error,
-    operator_import_signature, parse_timestamp, skill_artifact_result,
-)
-from store.composite import CompositeArtifactBackend
+from store.artifacts import artifact_error, operator_import_signature, parse_timestamp, skill_artifact_result
 from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
 from store.docs.search import index_version, search
 from store.lifecycle import LifecyclePolicy, parse_policy
-from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
+from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, _AuthorityError
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 
 logger = logging.getLogger(__name__)
 
 
-# Cap on parallel artifact fetches per display() call. Tuned for
-# "interactive viewer call against a single bus" rather than batch
-# ingest — pick something low enough that a 50-tab display doesn't
-# burst into 50 simultaneous bus requests, but high enough that
-# latency-bound (rather than CPU-bound) fetches don't serialize.
+# Bound the work submitted to SQLite by a single viewer request.
 _FETCH_CONCURRENCY = 8
 
-# Per-tab content cap for the viewer fetch. Sized so the renderer
-# sees the artifact body in full for any artifact under ~2 MiB —
-# orders of magnitude above the ``max_chars=4000`` token-budget
-# default the read skills use. A larger artifact will be truncated
-# at this boundary; the alternative (no cap, or a streamed body)
-# would let a single huge artifact dominate the viewer's process
-# memory, and the renderer pipeline assumes bytes-in-memory anyway.
-_VIEWER_FETCH_CAP_CHARS = 2_000_000
 
-
-def _build_backend(
-    *, config_path: str, bus_url: str, config: dict[str, Any] | None = None,
-) -> ArtifactBackend:
-    """Construct the artifact backend from YAML config.
-
-    Reads ``[artifacts] backend`` (one of ``bus``, ``local``,
-    ``composite``) and — for the local + composite backends —
-    ``[artifacts] db_path`` (relative paths resolve against the
-    config file's directory). Defaults to the bus-backed
-    read-only proxy so existing deployments keep working
-    without a config change.
-
-    The selection lives here rather than in ``__init__`` so tests
-    can call :meth:`StoreAgent.set_backend` without touching disk
-    and so the agent process surfaces a clear log line about
-    which backend is in use at startup.
-    """
-    if config is None:
-        config = _read_store_config(config_path)
-    cfg = config.get("artifacts")
-    if not isinstance(cfg, dict):
-        cfg = {}
-    backend_value = _str_or_none(cfg, "backend", config_path)
-    backend_kind = (backend_value or "bus").strip().lower()
-    if backend_kind == "local":
-        db_path_value = _str_or_none(cfg, "db_path", config_path)
-        db_path = _resolve_db_path(db_path_value, config_path)
-        logger.info("store backend: local (db_path=%s)", db_path)
-        return LocalArtifactStore(db_path)
-    if backend_kind == "composite":
-        db_path_value = _str_or_none(cfg, "db_path", config_path)
-        db_path = _resolve_db_path(db_path_value, config_path)
-        logger.info(
-            "store backend: composite (local db_path=%s, fallback bus_url=%s)",
-            db_path, bus_url,
-        )
-        return CompositeArtifactBackend(
-            local=LocalArtifactStore(db_path),
-            fallback=BusBackedArtifactStore(bus_url),
-        )
-    if backend_kind != "bus":
+def _artifact_db_path(config: dict[str, Any], config_path: str) -> str:
+    artifacts = config.get("artifacts")
+    db_path = artifacts.get("db_path") if isinstance(artifacts, dict) else None
+    if db_path is not None and not isinstance(db_path, str):
         logger.warning(
-            "unknown artifacts.backend=%r in %s — falling back to 'bus'",
-            backend_kind, config_path,
+            "invalid artifacts.db_path=%r in %s — expected string; using default",
+            db_path, config_path,
         )
-    logger.info("store backend: bus (bus_url=%s)", bus_url)
-    return BusBackedArtifactStore(bus_url)
-
-
-def _str_or_none(cfg: dict[str, Any], key: str, config_path: str) -> Optional[str]:
-    """Return the YAML-decoded ``cfg[key]`` if it's a string, else None.
-
-    YAML can decode ``backend: 1`` as an int and ``backend: ~`` as
-    None; the previous code went straight to ``.strip().lower()``
-    on the result and crashed at startup on either. Now we
-    log-and-default on any non-string so the agent boots
-    successfully and the operator sees the typo in the log.
-    """
-    value = cfg.get(key)
-    if value is None:
-        return None
-    if isinstance(value, str):
-        return value
-    logger.warning(
-        "invalid artifacts.%s=%r in %s — expected string; using default",
-        key, value, config_path,
-    )
-    return None
+        db_path = None
+    return _resolve_db_path(db_path, config_path)
 
 
 def _read_store_config(config_path: str) -> dict[str, Any]:
@@ -199,15 +101,7 @@ def _resolve_db_path(db_path: Optional[str], config_path: str) -> str:
 
 
 class StoreAgent(BaseAgent):
-    """Bus-native store agent.
-
-    Phase-1 scaffold (`fr_store_4ea7d48b`) plus Phase-2 reads
-    (`fr_store_08c1c6b2`) plus Phase-3 viewer surface
-    (`fr_store_d22556bb`). The read surface is backed by an
-    :class:`ArtifactBackend`; today that's a thin HTTP wrapper
-    around the bus REST routes, Phase 4 will swap in a local
-    SQLite implementation that owns the data.
-    """
+    """Bus-native agent backed by Store's own SQLite database."""
 
     # Cold-start orientation surface (fr_khonliang-bus-lib_6a82732c).
     WELCOME = Welcome(
@@ -215,10 +109,7 @@ class StoreAgent(BaseAgent):
         mission=(
             "Owns artifact storage — metadata, content, "
             "hash-immutable records — and a browser-rendered viewer for "
-            "ad-hoc inspection. Migrating from the bus's legacy artifact "
-            "REST surface to local SQLite via a composite read fallback. "
-            "Future backends (S3, GCS, network FS) plug into the "
-            "ArtifactBackend ABC without consumer changes."
+            "ad-hoc inspection. Artifacts and indexed documents live in Store's SQLite database."
         ),
         not_responsible_for=[
             "FR / spec / milestone state (developer)",
@@ -228,7 +119,7 @@ class StoreAgent(BaseAgent):
         entry_points=[
             WelcomeEntryPoint(
                 skill="artifact_create",
-                when_to_use="persist any payload (large diff, test output, JSON, markdown) — returns a stable artifact_id; requires a write-capable backend (artifacts.backend = local|composite)",
+                when_to_use="persist any payload (large diff, test output, JSON, markdown) — returns a stable artifact_id",
             ),
             WelcomeEntryPoint(
                 skill="artifact_get",
@@ -263,28 +154,12 @@ class StoreAgent(BaseAgent):
             self._lifecycle_policy, self._maintenance_interval = None, 0
         self._maintenance_stop = asyncio.Event()
         self._maintenance_task: asyncio.Task[None] | None = None
-        self._backend: ArtifactBackend = _build_backend(
-            config_path=self.config_path,
-            bus_url=self.bus_url,
-            config=config,
-        )
-
-    def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
-        """Override the backend (tests + future Phase-4 swap).
-
-        Returns the previous backend so callers that own its
-        lifecycle can close it themselves. We don't auto-close
-        because (a) tests pass in fakes that have no close()
-        anyway, and (b) doing it for the caller would force this
-        method to be async and would tangle test setup (the test
-        harness installs the backend before the event loop starts).
-        """
-        previous = self._backend
-        self._backend = backend
-        return previous
+        db_path = _artifact_db_path(config, self.config_path)
+        logger.info("Store artifact database: %s", db_path)
+        self._backend = LocalArtifactStore(db_path)
 
     async def start(self) -> None:
-        if self._maintenance_interval and self._local_authority() is not None:
+        if self._maintenance_interval:
             self._maintenance_stop.clear()
             self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
         try:
@@ -324,17 +199,7 @@ class StoreAgent(BaseAgent):
             self._maintenance_task = None
 
     async def shutdown(self) -> None:
-        """Tear down: close the artifact backend before disconnecting.
-
-        ``BaseAgent.shutdown`` closes the WebSocket and the
-        internal httpx client; the artifact backend has its own
-        httpx client (the one that talks to the bus REST surface)
-        which we own and must close too — otherwise process exit
-        emits "unclosed client" warnings. ``ArtifactBackend.close``
-        is part of the ABC contract (default no-op for stateless
-        backends), so we can call it directly without dynamic
-        lookup or shape guessing.
-        """
+        """Close Store's SQLite connection before disconnecting from the bus."""
         await self._stop_maintenance()
         try:
             await self._backend.close()
@@ -485,10 +350,7 @@ class StoreAgent(BaseAgent):
                 "new artifact's metadata (id, sha256, size_bytes, "
                 "created_at, …) on success or {error: ...} on "
                 "validation failure (missing kind/title, oversized "
-                "content, duplicate id). Only works against a "
-                "write-capable backend — the default bus-backed "
-                "backend is read-only and rejects with a clear "
-                "error envelope. Document publication also returns document_id, "
+                "content, duplicate id). Document publication also returns document_id, "
                 "version_id, created and republished (an existing version became head again).",
                 {
                     "kind": {"type": "string", "required": True},
@@ -505,7 +367,6 @@ class StoreAgent(BaseAgent):
                         "type": "array", "default": [],
                     },
                     "id": {
-                        # Legacy explicit IDs remain supported until cutover.
                         "type": "string", "default": "",
                         "description": (
                             "Optional caller-supplied id; "
@@ -592,37 +453,6 @@ class StoreAgent(BaseAgent):
                     "action": {"type": "string", "enum": ["report", "sweep"], "default": "report"},
                     "dry_run": {"type": "boolean", "default": True},
                 },
-            ),
-            Skill(
-                "artifact_migrate_from_bus",
-                "Copy artifacts from the bus's REST surface into "
-                "the local SQLite store, preserving artifact ids "
-                "so callers see the same id under both backends. "
-                "Returns {copied, skipped, errors, scanned, "
-                "dry_run}, plus an 'error' key if the bus list "
-                "request itself fails. Idempotent: ids already "
-                "present locally count as 'skipped'. Requires "
-                "backend=composite with a LocalArtifactStore "
-                "write target. The fallback (read source) is any "
-                "ArtifactBackend that implements the ABC; "
-                "production wires BusBackedArtifactStore. The "
-                "bus list endpoint does not "
-                "expose a paging cursor today, so this skill "
-                "migrates at most 'limit' artifacts (capped at "
-                "100) per call. Larger corpora are gated on the "
-                "bus-side cursor work (Phase 4c follow-up). "
-                "dry_run logs what would happen without writing.",
-                {
-                    "limit": {
-                        "type": "integer", "default": 100,
-                        "description": (
-                            "Page size for the bus list call; "
-                            "capped at 100 by the bus."
-                        ),
-                    },
-                    "dry_run": {"type": "boolean", "default": False},
-                },
-                since="0.6.0",
             ),
             Skill(
                 "display",
@@ -790,9 +620,6 @@ class StoreAgent(BaseAgent):
             allowed = {"indexed"} if indexed_search else {"outline", "section", "cite"}
             if mode not in allowed:
                 raise DocumentResponseError("invalid", "unsupported document mode")
-            local = self._local_authority()
-            if local is None:
-                raise DocumentResponseError("unavailable", "indexed documents require local Store")
             storage = _document_storage()
             identifiers = {key: _optional_string(args, key) or None for key in ("project", "document_id")}
             if indexed_search:
@@ -804,8 +631,8 @@ class StoreAgent(BaseAgent):
                 )})
 
             def read() -> dict[str, Any]:
-                with local._lock:
-                    conn = local._connect()
+                with self._backend._lock:
+                    conn = self._backend._connect()
                     try:
                         if indexed_search:
                             return search(conn, query, limit=limit, budget=budget, **identifiers)
@@ -816,7 +643,7 @@ class StoreAgent(BaseAgent):
                     except (DocumentResponseError, storage.DocumentError) as exc:
                         raise _AuthorityError(exc.code, str(exc)) from exc
 
-            result = await local._run_authority(read)
+            result = await self._backend._run_authority(read)
             if "error" in result and wire_size(result) > budget:
                 error = result["error"]
                 return error_response(error["code"], error.get("message", ""), budget)
@@ -859,21 +686,10 @@ class StoreAgent(BaseAgent):
             retry = _optional_string(args, "idempotency_key")
             hold = args.get("hold")
             document = args.get("document")
-            options = {}
-            media_type = "text/plain"
-            if retry is not None or hold is not None or document is not None:
-                local = self._local_authority()
-                if local is None:
-                    return _authority_unavailable()
-                backend = local
-                options["idempotency_key"] = retry
-                options["hold"] = hold
-                if document is not None:
-                    options["on_create"], media_type = _document_create_callback(document, content)
-                    options["idempotency_context"] = document
-            else:
-                backend = self._backend
-            return skill_artifact_result(await backend.create(
+            on_create, media_type = (
+                _document_create_callback(document, content) if document is not None else (None, "text/plain")
+            )
+            return await self._backend.create(
                 kind=kind,
                 title=title,
                 content=content,
@@ -885,20 +701,15 @@ class StoreAgent(BaseAgent):
                 source_artifacts=[str(s) for s in sources],
                 artifact_id=artifact_id,
                 ttl=ttl,
-                **options,
-            ))
+                idempotency_key=retry,
+                hold=hold,
+                on_create=on_create,
+                idempotency_context=document,
+            )
         except DocumentResponseError as exc:
             return artifact_error(exc.code, str(exc))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        except NotImplementedError as exc:
-            return artifact_error("unavailable", str(exc))
-
-    def _local_authority(self) -> LocalArtifactStore | None:
-        backend = self._backend
-        if isinstance(backend, CompositeArtifactBackend):
-            backend = backend.local
-        return backend if isinstance(backend, LocalArtifactStore) else None
 
     @handler("artifact_import")
     async def handle_artifact_import(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -923,16 +734,12 @@ class StoreAgent(BaseAgent):
             return artifact_error("invalid", "operator import payload is not valid JSON")
         if not hmac.compare_digest(signature, expected):
             return artifact_error("invalid", "operator import authorization required")
-        local = self._local_authority()
-        return await local.import_rows(rows, dry_run=dry_run, nonce=nonce) if local else _authority_unavailable()
+        return await self._backend.import_rows(rows, dry_run=dry_run, nonce=nonce)
 
     @handler("artifact_reserve")
     async def handle_artifact_reserve(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.reserve(
+            return await self._backend.reserve(
                 _required_string(args, "kind"),
                 _required_string(args, "producer", allow_empty=True),
                 _required_string(args, "session_id", allow_empty=True),
@@ -944,11 +751,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_commit")
     async def handle_artifact_commit(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.commit(
+            return await self._backend.commit(
                 _required_string(args, "id"), _required_string(args, "content", allow_empty=True),
                 title=_optional_string(args, "title"), metadata=args.get("metadata"),
                 hold=args.get("hold"),
@@ -958,11 +762,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_hold")
     async def handle_artifact_hold(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.hold(
+            return await self._backend.hold(
                 *(_required_string(args, key) for key in ("id", "holder", "reason")),
                 lease_seconds=args.get("lease_seconds"),
             )
@@ -971,44 +772,32 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_release")
     async def handle_artifact_release(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.release(_required_string(args, "id"), _required_string(args, "holder"))
+            return await self._backend.release(_required_string(args, "id"), _required_string(args, "holder"))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
     @handler("artifact_holds")
     async def handle_artifact_holds(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.holds(_required_string(args, "id"))
+            return await self._backend.holds(_required_string(args, "id"))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
     @handler("artifact_distill")
     async def handle_artifact_distill(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         try:
-            return await local.distill(_required_string(args, "id"), **_distill_args(args, 4000))
+            return await self._backend.distill(_required_string(args, "id"), **_distill_args(args, 4000))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
     @handler("artifact_distill_many")
     async def handle_artifact_distill_many(self, args: dict[str, Any]) -> dict[str, Any]:
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
         ids = args.get("ids")
         if not isinstance(ids, list) or not ids or any(not isinstance(aid, str) or not aid for aid in ids):
             return artifact_error("invalid", "ids must be a nonempty array of artifact IDs")
         try:
-            return await local.distill_many(ids, **_distill_args(args, 8000))
+            return await self._backend.distill_many(ids, **_distill_args(args, 8000))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
@@ -1023,179 +812,7 @@ class StoreAgent(BaseAgent):
         policy = self._lifecycle_policy
         if policy is None:
             return artifact_error("unavailable", "invalid Store lifecycle configuration")
-        local = self._local_authority()
-        if local is None:
-            return _authority_unavailable()
-        return await local.maintenance(policy, action, dry_run)
-
-    # -- artifact migration ----------------------------------------------
-
-    @handler("artifact_migrate_from_bus")
-    async def handle_artifact_migrate_from_bus(
-        self, args: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Copy bus-resident artifacts into the local SQLite store.
-
-        Reads the bus's ``/v1/artifacts`` paginated list via a
-        :class:`BusBackedArtifactStore` (the existing bus REST
-        surface), pulls each artifact's content with
-        ``backend.get(id, max_chars=large)``, then calls
-        ``LocalArtifactStore.create(artifact_id=...)`` so ids are
-        preserved. This legacy path skips duplicate IDs without
-        reconciliation; use operator-only ``artifact_import`` for
-        byte-complete, verified migration.
-
-        Single-page migration. The bus's list endpoint takes no
-        cursor, so this skill processes only the first ``limit``
-        rows (capped at the bus's ``MAX_LIST_LIMIT=100``) per
-        call. Real cursor support is a Phase 4c follow-up; until
-        then operators with corpora larger than 100 artifacts
-        re-run after each call's rows have been migrated and
-        will appear in subsequent ``list()`` results from
-        further down the queue (this assumes deletion / TTL
-        eviction surfaces older rows; otherwise migration of
-        the long tail is gated on the bus-side cursor work).
-
-        Requires the agent to have a write-capable local
-        backend AND a bus fallback — i.e. ``backend=composite``.
-        """
-        try:
-            limit = _int_arg(args, "limit", 100)
-            dry_run = _bool_arg(args, "dry_run", False)
-        except ValueError as exc:
-            return {"error": str(exc)}
-        # Cap at MAX_LIST_LIMIT (the bus's REST clamp; the
-        # local store enforces the same value) — asking for
-        # more wastes a round trip. Allow 0 as an explicit
-        # no-op (e.g. a connectivity / configuration smoke
-        # test that returns the standard response shape with
-        # zero counts).
-        if limit < 0:
-            limit = 0
-        if limit > MAX_LIST_LIMIT:
-            limit = MAX_LIST_LIMIT
-
-        # Validate endpoints BEFORE the ``limit==0`` no-op
-        # short-circuit so a misconfigured backend doesn't get a
-        # false-positive "all good" response. ``limit=0`` is meant
-        # to be a "config + plumbing wired correctly?" smoke test;
-        # silently reporting success when the backend has nothing
-        # to migrate to/from would defeat that.
-        local_target, fallback_source = _migration_endpoints(self._backend)
-        if local_target is None:
-            # Maintain the standard response shape on
-            # misconfiguration paths so callers can rely on
-            # consistent keys regardless of whether the run
-            # succeeded, partially failed, or never started.
-            # Name the detected backend type so operators see
-            # the exact mismatch — a composite wired with a
-            # custom local half is functionally distinct from a
-            # plain bus backend, and "read-only" alone hid that.
-            backend_type = type(self._backend).__name__
-            return {
-                "copied": 0, "skipped": 0,
-                "errors": [], "scanned": 0,
-                "dry_run": dry_run,
-                "error": (
-                    "artifact_migrate_from_bus requires "
-                    "backend=composite with a LocalArtifactStore "
-                    f"local half; current backend is {backend_type}"
-                ),
-            }
-        if fallback_source is None:
-            # Operator wants to migrate but didn't wire a fallback —
-            # nothing to copy from. Surface the misconfiguration
-            # explicitly rather than silently reporting 0 copied.
-            return {
-                "copied": 0, "skipped": 0,
-                "errors": [], "scanned": 0,
-                "dry_run": dry_run,
-                "error": (
-                    "no bus fallback configured; set backend=composite "
-                    "to enable migration"
-                ),
-            }
-
-        # Endpoints validated; ``limit=0`` is now the "config
-        # confirmed, no actual migration requested" success path.
-        if limit == 0:
-            return {
-                "copied": 0, "skipped": 0,
-                "errors": [], "scanned": 0,
-                "dry_run": dry_run,
-            }
-
-        copied = 0
-        skipped = 0
-        errors: list[dict[str, Any]] = []
-        scanned = 0
-
-        # The bus's list endpoint accepts a ``limit`` but no
-        # cursor / before_id, so calling it twice with the same
-        # filter args returns the same first ``limit`` rows. A
-        # naive paging loop would spin forever (after the first
-        # page every subsequent page is "all already seen") or
-        # exit after one page either way — we just call once and
-        # honestly limit the migration to the first ``limit``
-        # rows. Operators with larger corpora re-run via filter
-        # variants once the bus's list surface grows a cursor
-        # (Phase 4c follow-up).
-        page = await fallback_source.list(limit=limit)
-        if isinstance(page, dict):
-            # Include ``dry_run`` here too so callers see a
-            # consistent response shape on every code path,
-            # not just the success branch.
-            return {
-                "copied": copied, "skipped": skipped,
-                "errors": errors, "scanned": scanned,
-                "dry_run": dry_run,
-                "error": page.get("error", "bus list failed"),
-            }
-        for meta in page:
-            if not isinstance(meta, dict):
-                continue
-            raw_id = str(meta.get("id") or "")
-            # Strip whitespace to match the normalization done in
-            # ``_required_id`` / ``handle_artifact_create``;
-            # otherwise a whitespace-suffixed id round-trips into
-            # local SQLite with the suffix and never matches a
-            # subsequent ``art_xyz`` read.
-            aid = raw_id.strip()
-            scanned += 1
-            outcome = await _migrate_one(
-                aid=aid, meta=meta,
-                source=fallback_source,
-                target=local_target,
-                dry_run=dry_run,
-            )
-            if outcome == "copied":
-                copied += 1
-            elif outcome == "skipped":
-                skipped += 1
-            else:
-                # Preserve the pre-strip id (or a sentinel) in
-                # error reports so an operator can grep the bus
-                # corpus for the offending row. Three cases:
-                # truly missing → ``<missing>``; a
-                # whitespace-only id (which strips to empty) →
-                # ``<whitespace-only id: '...'>`` so the
-                # original whitespace is visible; otherwise the
-                # raw id passes through.
-                if raw_id == "":
-                    reported_id = "<missing>"
-                elif raw_id.strip() == "":
-                    reported_id = f"<whitespace-only id: {raw_id!r}>"
-                else:
-                    reported_id = raw_id
-                errors.append({"id": reported_id, "error": outcome})
-
-        return {
-            "copied": copied,
-            "skipped": skipped,
-            "errors": errors,
-            "scanned": scanned,
-            "dry_run": dry_run,
-        }
+        return await self._backend.maintenance(policy, action, dry_run)
 
     # -- display ----------------------------------------------------------
 
@@ -1220,10 +837,7 @@ class StoreAgent(BaseAgent):
 
         # Pre-fetch every artifact while we're still on the event
         # loop — keeps the HTTP server thread free of cross-loop
-        # plumbing. Fetches run concurrently with a small
-        # concurrency cap so a 50-artifact display doesn't pay
-        # 50 * round_trip_time of latency, and the bus doesn't
-        # take a thundering-herd burst either.
+        # plumbing. Bound concurrent reads to avoid flooding SQLite.
         sem = asyncio.Semaphore(_FETCH_CONCURRENCY)
 
         async def _fetch_one(ref: ArtifactRef) -> PreparedTab:
@@ -1263,243 +877,12 @@ class StoreAgent(BaseAgent):
     async def _fetch_for_viewer(
         self, artifact_id: str
     ) -> Tuple[str, bytes, dict[str, Any]]:
-        """Resolve an artifact for the renderer via the backend.
-
-        Goes through ``self._backend`` directly rather than
-        round-tripping through the bus — the viewer runs inside
-        the store agent process, so an in-process call is the
-        correct path. Phase 4 swaps ``self._backend`` for a local
-        SQLite implementation without touching this method.
-        """
-        # Cap the body at :data:`_VIEWER_FETCH_CAP_CHARS`. Sized so
-        # any artifact under ~2 MiB renders in full; larger
-        # artifacts are truncated at the cap (the renderer
-        # pipeline holds bytes-in-memory, so unbounded fetches
-        # would let a single huge artifact dominate the viewer's
-        # process memory).
-        payload = await self._backend.get(
-            artifact_id,
-            offset=0,
-            max_chars=_VIEWER_FETCH_CAP_CHARS,
-        )
-        if not isinstance(payload, dict):
-            raise RuntimeError(
-                f"backend.get returned non-dict: {type(payload).__name__}"
-            )
+        """Read a bounded tab body and renderer metadata from SQLite."""
+        payload = await self._backend.get(artifact_id, max_chars=HARD_MAX_CHARS)
         if "error" in payload:
             raise RuntimeError(payload["error"])
-        body_text = payload.get("text") or payload.get("body") or ""
-        body = (
-            body_text.encode("utf-8")
-            if isinstance(body_text, str)
-            else bytes(body_text)
-        )
-        meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-        content_type = (
-            meta.get("content_type")
-            or payload.get("content_type")
-            or "text/plain"
-        )
-        return content_type, body, dict(meta)
-
-
-def _migration_endpoints(
-    backend: ArtifactBackend,
-) -> Tuple[Optional[ArtifactBackend], Optional[ArtifactBackend]]:
-    """Pick out (local_target, fallback_source) from the live backend.
-
-    Migration only works when the write target is a
-    :class:`LocalArtifactStore`: ``_migrate_one``'s
-    duplicate-detection path checks for ``LocalArtifactStore``'s
-    specific ``"duplicate artifact id"`` envelope, and a
-    custom local half wouldn't increment the ``skipped`` count
-    correctly. The fallback (read source) can be any
-    ``ArtifactBackend`` that satisfies the ABC; tests use stub
-    backends and production wires ``BusBackedArtifactStore``.
-
-    For ``backend=composite`` the public ``local`` / ``fallback``
-    accessors expose both halves so the migration doesn't depend
-    on private attribute names. ``backend=local`` has no
-    fallback (caller surfaces a clear error). ``backend=bus``
-    has no local target — also a misconfiguration for
-    migration.
-    """
-    if isinstance(backend, CompositeArtifactBackend):
-        local = backend.local
-        fallback = backend.fallback
-        if isinstance(local, LocalArtifactStore):
-            return local, fallback
-        # Miswired composite (custom local half): the
-        # duplicate-id envelope shape isn't guaranteed, so
-        # decline rather than report misleading skip counts.
-        return None, None
-    if isinstance(backend, LocalArtifactStore):
-        # Local-only — no fallback configured, so nothing to
-        # migrate from. The handler returns a clear error so the
-        # operator switches to backend=composite.
-        return backend, None
-    return None, None
-
-
-# Cap for the per-artifact content fetch during migration. Sourced
-# from :data:`store.local_store.HARD_MAX_CHARS` (which mirrors the
-# bus's REST clamp) so changing the cap in one place propagates
-# here too. The previous 11M ceiling was effectively dead — bus
-# clamped the request to 20K anyway — but would have permitted
-# very large transfers against a non-bus backend that honored
-# ``max_chars`` directly. A fetch of an artifact larger than this
-# cap returns ``truncated=True`` and ``_migrate_one`` records it
-# as a per-artifact error rather than writing partial content.
-# Phase 4c may revisit by switching migration to a streaming
-# endpoint.
-_MIGRATION_FETCH_CAP_CHARS = HARD_MAX_CHARS
-
-
-def _bool_arg(args: dict[str, Any], name: str, default: bool = False) -> bool:
-    """Coerce ``args[name]`` to bool with strict policy.
-
-    Real ``bool`` values pass through unchanged. Common
-    case-insensitive string forms are accepted because some bus
-    clients route args through JSON or YAML and the human-typed
-    shape varies:
-
-    * truthy: ``"true"``, ``"1"``, ``"yes"``
-    * falsy: ``"false"``, ``"0"``, ``"no"``, ``""`` (empty string
-      maps to the default-falsy convention used elsewhere in
-      this module)
-
-    Anything else raises ``ValueError`` so the handler can
-    return a clean envelope — silently treating ``"false"`` as
-    truthy (the default ``bool(value)`` policy on non-empty
-    strings) was the surprising behavior the previous version
-    exhibited.
-    """
-    if name not in args:
-        return default
-    value = args[name]
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in ("true", "1", "yes"):
-            return True
-        if norm in ("false", "0", "no", ""):
-            return False
-    raise ValueError(f"{name} must be a boolean")
-
-
-async def _migrate_one(
-    *,
-    aid: str,
-    meta: dict[str, Any],
-    source: ArtifactBackend,
-    target: ArtifactBackend,
-    dry_run: bool,
-) -> str:
-    """Copy a single artifact from source → target.
-
-    Returns ``"copied"`` / ``"skipped"`` / ``"<error string>"``.
-    Pre-flight validates required fields and skips ids already
-    present locally so dry-run counts match what a real run
-    would do.
-    """
-    if not aid:
-        return "missing id"
-
-    # Match ``handle_artifact_create``'s normalization so a
-    # whitespace-only ``"   "`` from the bus side doesn't pass
-    # validation and end up persisted locally.
-    kind = str(meta.get("kind") or "").strip()
-    title = str(meta.get("title") or "").strip()
-    if not kind:
-        return "create failed: kind is required"
-    if not title:
-        return "create failed: title is required"
-
-    # Existence check up front: a duplicate-id row will be
-    # skipped on the real run, so report it in dry-run too. The
-    # metadata round-trip is cheap (no content) and keeps
-    # ``copied`` / ``skipped`` aligned across modes. Only the
-    # explicit ``"artifact not found"`` envelope falls through
-    # to fetch — a different error (e.g. ``"local store error"``
-    # from a sqlite failure) surfaces per-artifact so a real
-    # local-side issue isn't masked by an attempted create.
-    existing = await target.metadata(aid)
-    if isinstance(existing, dict):
-        if "error" not in existing:
-            return "skipped"
-        if existing.get("error") != "artifact not found":
-            return f"metadata failed: {existing['error']}"
-
-    body = await source.get(aid, offset=0, max_chars=_MIGRATION_FETCH_CAP_CHARS)
-    if not isinstance(body, dict):
-        # An ABC-conforming backend always returns a dict; a stub
-        # or a custom backend that violates the contract would
-        # otherwise crash at ``body.get(...)``. Surface as a
-        # per-artifact error rather than letting it abort the
-        # whole migration run.
-        return f"fetch returned non-dict: {type(body).__name__}"
-    if "error" in body:
-        return f"fetch failed: {body['error']}"
-    if body.get("truncated") is True:
-        # Don't silently migrate partial content. The bus's REST
-        # surface caps reads at HARD_MAX_CHARS=20000 today; this
-        # cap could be raised in the future, but until then the
-        # migration's content fetch must NOT be truncated. Surface
-        # the truncation as a per-artifact error so the operator
-        # knows which ids need a different transport.
-        return "fetch truncated"
-    text = body.get("text") or body.get("body") or ""
-    if not isinstance(text, str):
-        return "non-string content"
-    if dry_run:
-        return "copied"
-    raw_sources = meta.get("source_artifacts")
-    sources = (
-        # Coerce every element to ``str`` to match
-        # ``handle_artifact_create``'s normalization (avoids
-        # persisting unexpected element types like ints).
-        [str(s) for s in raw_sources]
-        if isinstance(raw_sources, list)
-        else []
-    )
-    raw_ttl = meta.get("ttl")
-    # Match ``handle_artifact_create``'s normalization exactly:
-    # ``str(raw or "").strip() or None``. Anything falsey
-    # (including ``0`` / ``False`` / ``""`` / whitespace-only)
-    # collapses to ``None`` so we don't persist invalid TTLs
-    # like the literal string ``"0"`` or ``"False"`` that the
-    # type system would read as "has TTL".
-    ttl: Optional[str] = str(raw_ttl or "").strip() or None
-    try:
-        result = await target.create(
-            kind=kind,
-            title=title,
-            content=text,
-            producer=str(meta.get("producer") or ""),
-            session_id=str(meta.get("session_id") or ""),
-            trace_id=str(meta.get("trace_id") or ""),
-            content_type=str(meta.get("content_type") or "text/plain"),
-            metadata=meta.get("metadata") if isinstance(meta.get("metadata"), dict) else {},
-            source_artifacts=sources,
-            artifact_id=aid,
-            ttl=ttl,
-        )
-    except NotImplementedError as exc:
-        # ABC default raise (read-only backend) — should be
-        # impossible from the composite path that selected
-        # ``backend.local`` as the target, but a custom or
-        # miswired backend could still hit this. Surface the
-        # crash as a per-artifact error so the migration keeps
-        # iterating instead of taking down the whole skill.
-        return f"create failed: {exc}"
-    if isinstance(result, dict) and "error" in result:
-        error = result["error"]
-        message = error.get("message", "") if isinstance(error, dict) else error
-        if message == "duplicate artifact id":
-            return "skipped"
-        return f"create failed: {message}"
-    return "copied"
+        artifact = payload["artifact"]
+        return artifact["content_type"], payload["text"].encode("utf-8"), artifact["metadata"]
 
 
 def _required_id(args: dict[str, Any]) -> str:
@@ -1560,10 +943,6 @@ def _document_create_callback(document: Any, content: str):
     return publish, media_type
 
 
-def _authority_unavailable() -> dict[str, Any]:
-    return artifact_error("unavailable", "artifact operation requires a local or composite Store backend")
-
-
 def _distill_parameters(default_chars: int) -> dict[str, Any]:
     return {
         "mode": {"type": "string", "default": "brief"},
@@ -1581,7 +960,16 @@ def _distill_args(args: dict[str, Any], default_chars: int) -> dict[str, Any]:
         "max_chars": _int_arg(args, "max_chars", default_chars),
     }
     if "cache" in args:
-        result["cache"] = _bool_arg(args, "cache", False)
+        cache = args["cache"]
+        if isinstance(cache, str):
+            value = cache.strip().lower()
+            if value in ("true", "1", "yes"):
+                cache = True
+            elif value in ("false", "0", "no", ""):
+                cache = False
+        if not isinstance(cache, bool):
+            raise ValueError("cache must be a boolean")
+        result["cache"] = cache
     if args.get("cache_ttl_seconds") is not None:
         result["cache_ttl_seconds"] = _required_int(args, "cache_ttl_seconds")
     return result
