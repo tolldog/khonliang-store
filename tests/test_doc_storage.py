@@ -104,10 +104,10 @@ def test_reingest_and_revisions_reuse_local_placements(conn):
     assert after[2]["subtree_hash"] != before[2]["subtree_hash"]
     assert read_body(conn, before[2]["body_hash"]) == b"old\n"
 
-    assert ingest(conn, first_text, on_version_published=published) == first | {"created": False}
-    assert resolve_head(conn, first["document_id"]) == two
+    assert ingest(conn, first_text, on_version_published=published) == first | {"created": False, "republished": True}
+    assert resolve_head(conn, first["document_id"]) == one
     assert resolve_legacy(conn, project="research", owner="lab", id_kind="source", legacy_id="same")["version_id"] == one
-    assert events == [(one, None), (two, one)]
+    assert events == [(one, None), (two, one), (one, two)]
 
 
 def test_extractor_version_is_part_of_the_binding(conn, monkeypatch):
@@ -169,7 +169,9 @@ def test_source_locator_revision_keeps_original_binding(conn):
         original["version_id"]: "paper:1", revised["version_id"]: "paper:2",
     }
     assert resolve_head(conn, original["document_id"]) == revised["version_id"]
-    assert ingest(conn, raw, legacy="paper", source_locator="paper:1") == original | {"created": False}
+    assert ingest(conn, raw, legacy="paper", source_locator="paper:1") == original | {
+        "created": False, "republished": True,
+    }
 
 
 def test_scoped_identity_and_conflicting_aliases(conn):

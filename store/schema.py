@@ -68,6 +68,7 @@ _HOLD_LEASES = (
        BEGIN SELECT RAISE(ABORT, 'artifact is held'); END""",
 )
 _DOCUMENT_STORAGE = (
+    "ALTER TABLE artifact_idempotency ADD COLUMN publication_result_json TEXT",
     """CREATE TABLE documents (
         document_id TEXT PRIMARY KEY, project TEXT NOT NULL, owner TEXT NOT NULL,
         title TEXT, source_locator TEXT, media_type TEXT, head_version_id TEXT,
@@ -83,7 +84,12 @@ _DOCUMENT_STORAGE = (
     """CREATE UNIQUE INDEX idx_doc_versions_binding ON doc_versions (
         document_id, tree_hash, coalesce(raw_sha256, ''), extractor, extractor_version, coalesce(source_locator, '')
     )""",
-    "CREATE INDEX idx_doc_versions_raw ON doc_versions(raw_artifact_id) WHERE raw_artifact_id IS NOT NULL",
+    """CREATE TABLE doc_version_sources (
+        version_id TEXT NOT NULL REFERENCES doc_versions(version_id),
+        raw_artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        PRIMARY KEY (version_id, raw_artifact_id)
+    )""",
+    "CREATE INDEX idx_doc_version_sources_raw ON doc_version_sources(raw_artifact_id)",
     """CREATE TABLE blobs (
         body_hash TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), codec TEXT NOT NULL
     )""",
@@ -124,14 +130,18 @@ _DOCUMENT_STORAGE = (
        BEGIN SELECT RAISE(ABORT, 'document version is held'); END""",
     """CREATE TRIGGER doc_versions_protect_raw_hold
        BEFORE DELETE ON artifact_holds WHEN EXISTS (
-           SELECT 1 FROM doc_versions WHERE raw_artifact_id = OLD.artifact_id
+           SELECT 1 FROM doc_version_sources JOIN doc_versions USING (version_id)
+           WHERE doc_version_sources.raw_artifact_id = OLD.artifact_id
            AND OLD.holder = 'store:doc-version:' || version_id
        )
        BEGIN SELECT RAISE(ABORT, 'artifact is held by a document version'); END""",
     """CREATE TRIGGER doc_versions_release_raw_hold
-       AFTER DELETE ON doc_versions WHEN OLD.raw_artifact_id IS NOT NULL
-       BEGIN DELETE FROM artifact_holds WHERE artifact_id = OLD.raw_artifact_id
-             AND holder = 'store:doc-version:' || OLD.version_id; END""",
+       AFTER DELETE ON doc_versions
+       BEGIN
+           DELETE FROM artifact_holds WHERE holder = 'store:doc-version:' || OLD.version_id
+               AND artifact_id IN (SELECT raw_artifact_id FROM doc_version_sources WHERE version_id = OLD.version_id);
+           DELETE FROM doc_version_sources WHERE version_id = OLD.version_id;
+       END""",
 )
 _MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE)
 
