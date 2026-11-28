@@ -496,7 +496,7 @@ class StoreAgent(BaseAgent):
                     },
                     "ttl": {"type": "string", "default": ""},
                     "idempotency_key": {"type": "string", "description": "Producer-scoped retry key, up to 128 chars."},
-                    "hold": {"type": "object", "description": "Optional {holder, reason}, registered atomically with the artifact."},
+                    "hold": {"type": "object", "description": "Optional {holder, reason, lease_seconds?}, registered atomically with the artifact."},
                 },
                 since="0.5.0",
             ),
@@ -530,16 +530,17 @@ class StoreAgent(BaseAgent):
                     "content": {"type": "string", "required": True},
                     "title": {"type": "string"},
                     "metadata": {"type": "object"},
-                    "hold": {"type": "object", "description": "Optional {holder, reason}, registered atomically with publication."},
+                    "hold": {"type": "object", "description": "Optional {holder, reason, lease_seconds?}, registered atomically with publication."},
                 },
             ),
             Skill(
                 "artifact_hold",
-                "Register a stable holder and reason to protect an artifact from reclamation.",
+                "Register or renew a hold. Without a lease_seconds duration the hold is permanent.",
                 {
                     "id": {"type": "string", "required": True},
                     "holder": {"type": "string", "required": True},
                     "reason": {"type": "string", "required": True},
+                    "lease_seconds": {"type": "number", "description": "Positive duration in seconds."},
                 },
             ),
             Skill(
@@ -885,7 +886,10 @@ class StoreAgent(BaseAgent):
         if local is None:
             return _authority_unavailable()
         try:
-            return await local.hold(*(_required_string(args, key) for key in ("id", "holder", "reason")))
+            return await local.hold(
+                *(_required_string(args, key) for key in ("id", "holder", "reason")),
+                lease_seconds=args.get("lease_seconds"),
+            )
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 

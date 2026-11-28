@@ -1,6 +1,9 @@
 """Exercise maintenance against the migrated Store schema and agent wiring."""
 
 import asyncio
+import json
+import time
+from types import SimpleNamespace
 
 import pytest
 from khonliang_bus import BaseAgent
@@ -129,3 +132,46 @@ async def test_schedule_defaults_off_and_read_only_store_cannot_maintain(tmp_pat
         assert (await harness.call("store_maintenance", {}))["error"]["code"] == "unavailable"
     finally:
         await harness.agent.shutdown()
+
+
+async def test_sweep_expires_and_audits_leases_but_keeps_permanent_holds(tmp_path, monkeypatch):
+    harness = make_store(tmp_path, enforce=True)
+    clock = [time.time()]
+    monkeypatch.setattr("store.local_store.time", SimpleNamespace(time=lambda: clock[0]))
+    agent = harness.agent
+    try:
+        args = {"kind": "tool_result", "title": "Out", "content": "body", "ttl": "2000-01-01T00:00:00Z"}
+        hold = {"holder": "researcher:staging", "reason": "in flight"}
+        leased = {**hold, "lease_seconds": 30}
+        expiring = (await harness.call("artifact_create", {**args, "hold": leased}))["id"]
+        permanent = (await harness.call("artifact_create", {**args, "hold": hold}))["id"]
+        await harness.call("artifact_hold", {
+            **leased, "holder": "researcher:secondary", "id": permanent, "lease_seconds": 10,
+        })
+        sweep = {"action": "sweep", "dry_run": False}
+        before = await harness.call("store_maintenance", sweep)
+        assert before["candidates"] == []
+        clock[0] += 30
+        preview = await harness.call("store_maintenance", {"action": "sweep"})
+        assert preview["deleted"] == 0
+        assert [(row["id"], row["action"]) for row in preview["candidates"]] == [
+            (permanent, "expire_hold"), (expiring, "expire_hold"), (expiring, "delete_artifact"),
+        ]
+        conn = agent._backend._connect()
+        assert conn.execute("SELECT COUNT(*) FROM artifact_holds").fetchone()[0] == 3
+        applied = await harness.call("store_maintenance", sweep)
+        assert applied["candidates"] == preview["candidates"]
+        assert applied["deleted"] == 3
+        assert (await harness.call("artifact_metadata", {"id": expiring}))["error"]["code"] == "not_found"
+        remaining = await harness.call("artifact_holds", {"id": permanent})
+        assert [(entry["holder"], entry["reason"]) for entry in remaining["holds"]] == [(hold["holder"], hold["reason"])]
+        assert conn.execute("SELECT count(*) FROM artifact_holds").fetchone()[0] == 1
+        events = conn.execute(
+            "SELECT artifact_id, reason, details_json FROM store_events WHERE action = 'expire_hold' ORDER BY seq"
+        )
+        assert [(aid, reason, json.loads(details)["holder"]) for aid, reason, details in events] == [
+            (permanent, "expired_hold_lease", "researcher:secondary"),
+            (expiring, "expired_hold_lease", hold["holder"]),
+        ]
+    finally:
+        await agent.shutdown()

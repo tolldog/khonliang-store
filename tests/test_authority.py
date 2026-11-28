@@ -6,6 +6,7 @@ import hashlib
 import sqlite3
 import time
 import uuid
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
@@ -15,6 +16,7 @@ from store.agent import StoreAgent
 from store.artifacts import operator_import_signature
 from store.composite import CompositeArtifactBackend
 from store.local_store import LocalArtifactStore, _SCHEMA
+from store.schema import _LIFECYCLE, _IDEMPOTENCY
 
 
 pytestmark = pytest.mark.asyncio
@@ -69,11 +71,35 @@ async def test_upgrades_and_reopens_legacy_database(tmp_path):
         local = LocalArtifactStore(path)
         assert (await local.metadata("art_old"))["title"] == "Old"
         conn = local._connect()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
         use = conn.execute("SELECT last_access_at, access_count, retention_class, extra FROM artifacts").fetchone()
         assert tuple(use) == (None, 0, None, "{}")
         for table in ("artifact_holds", "artifact_reservations", "store_events", "artifact_idempotency"):
             assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+        await local.close()
+
+
+async def test_migration_keeps_existing_holds_permanent(tmp_path):
+    path = str(tmp_path / "protected.db")
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(_SCHEMA)
+        with conn:
+            for statement in (*_LIFECYCLE, *_IDEMPOTENCY):
+                conn.execute(statement)
+            conn.execute("PRAGMA user_version = 2")
+            conn.execute("INSERT INTO artifacts(id, kind, title, size_bytes, sha256, content) VALUES ('art_legacy', 'log', 'Old', 1, 'x', 'x')")
+            conn.execute("INSERT INTO artifact_holds VALUES ('art_legacy', 'r', 'saved', 1)")
+    finally:
+        conn.close()
+    local = LocalArtifactStore(path)
+    try:
+        assert (await local.holds("art_legacy"))["holds"] == [{"holder": "r", "reason": "saved", "created_at": 1}]
+        conn = local._connect()
+        assert conn.execute("SELECT expires_at FROM artifact_holds").fetchone()[0] is None
+        with pytest.raises(sqlite3.IntegrityError, match="artifact is held"), conn:
+            conn.execute("DELETE FROM artifacts WHERE id = 'art_legacy'")
+    finally:
         await local.close()
 
 
@@ -251,6 +277,63 @@ async def test_atomic_hold_and_idempotent_replay(authority, operation):
     assert await harness.call("artifact_holds", {"id": aid}) == stored
     assert (await harness.call(skill, {**inputs, "hold": {**hold, "reason": "different"}}))["error"]["code"] == "conflict"
     assert await harness.call("artifact_holds", {"id": aid}) == stored
+
+
+@pytest.mark.parametrize("operation", ["create", "commit"])
+async def test_atomic_leased_hold_is_renewed_by_identical_replay(authority, monkeypatch, operation):
+    harness, _ = authority
+    clock = [time.time()]
+    monkeypatch.setattr("store.local_store.time", SimpleNamespace(time=lambda: clock[0]))
+    hold = {"holder": "researcher:staging", "reason": "ingest in progress", "lease_seconds": 60}
+    if operation == "create":
+        inputs = {"kind": "log", "title": "out", "content": "body", "idempotency_key": "create-leased"}
+    else:
+        reserved = await harness.call("artifact_reserve", {"kind": "log", "producer": "p", "session_id": "s"})
+        inputs = {**reserved, "content": "body"}
+    skill = f"artifact_{operation}"
+    for invalid in [0, -1, True, "60"]:
+        result = await harness.call(skill, {**inputs, "hold": {**hold, "lease_seconds": invalid}})
+        assert result["error"]["code"] == "invalid"
+    first = await harness.call(skill, {**inputs, "hold": hold})
+    ref = {"id": first["id"]}
+    lease = (await harness.call("artifact_holds", ref))["holds"][0]
+    assert lease["expires_at"] == clock[0] + 60
+    clock[0] += 20
+    assert await harness.call(skill, {**inputs, "hold": {**hold, "lease_seconds": 60.0}}) == first
+    expected = {**lease, "expires_at": clock[0] + 60}
+    assert (await harness.call("artifact_holds", ref))["holds"] == [expected]
+    assert (await harness.call(skill, {**inputs, "hold": {**hold, "lease_seconds": 61}}))["error"]["code"] == "conflict"
+    clock[0] = expected["expires_at"]
+    assert (await harness.call("artifact_holds", ref))["holds"] == []
+
+
+async def test_hold_renewal_never_shortens_a_lease_or_downgrades_a_permanent_hold(authority, monkeypatch):
+    harness, local = authority
+    clock = [time.time()]
+    monkeypatch.setattr("store.local_store.time", SimpleNamespace(time=lambda: clock[0]))
+    artifact = await harness.call("artifact_create", {"kind": "log", "title": "out", "content": "body"})
+    hold = {"id": artifact["id"], "holder": "researcher:stage", "reason": "ingest"}
+    leased = {**hold, "lease_seconds": 60}
+    first = await harness.call("artifact_hold", leased)
+    assert first["holds"][0]["expires_at"] == clock[0] + 60
+    assert await harness.call("artifact_hold", leased) == first
+    assert (await harness.call("artifact_hold", {**leased, "lease_seconds": float("inf")}))["error"]["code"] == "invalid"
+    clock[0] += 30
+    assert await harness.call("artifact_hold", {**leased, "lease_seconds": 10}) == first
+    renewed = await harness.call("artifact_hold", leased)
+    assert renewed["holds"][0]["expires_at"] == clock[0] + 60
+    assert renewed["holds"][0]["created_at"] == first["holds"][0]["created_at"]
+    permanent = await harness.call("artifact_hold", hold)
+    assert "expires_at" not in permanent["holds"][0]
+    assert await harness.call("artifact_hold", leased) == permanent
+    conn = local._connect()
+    with pytest.raises(sqlite3.IntegrityError, match="artifact is held"), conn:
+        conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact["id"],))
+    with conn:
+        # Set an elapsed lease directly to also exercise the trigger before
+        # maintenance has removed the expired hold row.
+        conn.execute("UPDATE artifact_holds SET expires_at = 0 WHERE artifact_id = ?", (artifact["id"],))
+        assert conn.execute("DELETE FROM artifacts WHERE id = ?", (artifact["id"],)).rowcount == 1
 
 
 async def test_only_successful_body_reads_update_usage(authority):
