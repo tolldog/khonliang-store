@@ -70,7 +70,7 @@ def _data_dir(conn: sqlite3.Connection, data_dir: str | Path | None) -> Path:
     raise DocumentInvalid("a data directory is required for an in-memory database")
 
 
-def _extract(raw: bytes, media_type: str, extractor: str) -> tuple[str, tuple[MarkdownSection, ...]]:
+def _extract(raw: bytes, media_type: str, extractor: str) -> tuple[str, str, tuple[MarkdownSection, ...]]:
     # The base Store upgrade and raw-artifact skills still work on older bus-lib.
     try:
         from khonliang_bus.docindex import MarkdownSection, extract_markdown_sections, normalize_text, section_hash, tree_hash
@@ -80,11 +80,11 @@ def _extract(raw: bytes, media_type: str, extractor: str) -> tuple[str, tuple[Ma
         raise DocumentUnavailable("document indexing requires khonliang-bus-lib with docindex") from exc
 
     if media_type == "text/markdown" and extractor == "markdown-v1":
-        return "markdown", extract_markdown_sections(raw)
+        return "markdown", "1", extract_markdown_sections(raw)
     if media_type == "text/plain" and extractor in ("markdown-v1", "plain-v1"):
         body = normalize_text(raw)
         digest = section_hash(body)
-        return "plain", (MarkdownSection((), body, 0, len(body), digest, tree_hash(digest)),)
+        return "plain", "1", (MarkdownSection((), body, 0, len(body), digest, tree_hash(digest)),)
     raise DocumentInvalid("unsupported document media type or extractor")
 
 
@@ -115,9 +115,9 @@ def ingest_text(
     """Publish a canonical tree; look up documents by scoped legacy ID or source.
 
     A string legacy ID denotes a source locator alias, while an ``('artifact', id)``
-    alias denotes a specific import and cannot be rebound. Version identity uses
-    the canonical tree; retrying an older tree returns that version without moving
-    a newer head. The original raw binding is immutable even on a normalized retry.
+    alias denotes a specific import and cannot be rebound. Versions bind the tree
+    to its raw checksum, extraction recipe and source locator. Retrying an older
+    binding returns that version without moving a newer head.
     The optional hook receives (conn, new version, previous head) before commit.
     """
     if not all(isinstance(value, str) and value.strip() for value in (project, owner)):
@@ -135,7 +135,7 @@ def ingest_text(
         raise DocumentInvalid("document text must be str or UTF-8 bytes")
     try:
         raw = text.encode("utf-8") if isinstance(text, str) else text
-        extractor_name, sections = _extract(raw, media_type, extractor)
+        extractor_name, extractor_version, sections = _extract(raw, media_type, extractor)
     except UnicodeError as exc:
         raise DocumentInvalid("document text is not valid UTF-8") from exc
     raw_sha256 = hashlib.sha256(raw).hexdigest()
@@ -185,27 +185,32 @@ def ingest_text(
                 raise PackIntegrityError("legacy ID has no matching scoped document")
             previous_head = row[0]
 
-        version_id = "ver_" + hashlib.sha256(f"{tree_hash}|{document_id}".encode("ascii")).hexdigest()[:24]
+        binding = (document_id, tree_hash, raw_sha256, extractor_name, extractor_version, source_locator)
         existing = conn.execute(
-            "SELECT document_id, tree_hash, raw_sha256 FROM doc_versions WHERE version_id = ?", (version_id,),
+            """SELECT version_id FROM doc_versions
+               WHERE document_id = ? AND tree_hash = ? AND coalesce(raw_sha256, '') = coalesce(?, '')
+                 AND extractor = ? AND extractor_version = ?
+                 AND coalesce(source_locator, '') = coalesce(?, '')""",
+            binding,
         ).fetchone()
-        if existing is not None and (existing[0], existing[1]) != (document_id, tree_hash):
-            raise DocumentConflict("document version ID collision")
-        if legacy is not None and legacy[0] == "artifact" and (
-            (alias is not None and alias[1] != version_id)
-            or (existing is not None and existing[2] != raw_sha256)
-        ):
+        version_id = existing[0] if existing is not None else None
+        if legacy is not None and legacy[0] == "artifact" and alias is not None and alias[1] != version_id:
             raise DocumentConflict("legacy artifact ID does not match this immutable version")
 
-        created = existing is None
+        created = version_id is None
         if created:
+            while True:
+                version_id = f"ver_{secrets.token_hex(12)}"
+                inserted = conn.execute(
+                    """INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_sha256, extractor,
+                                                extractor_version, source_locator, raw_artifact_id, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(version_id) DO NOTHING""",
+                    (version_id, *binding, raw_artifact_id, now),
+                )
+                if inserted.rowcount == 1:
+                    break
             _store_bodies(conn, data_dir, sections, now)
-            conn.execute(
-                """INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_artifact_id, raw_sha256,
-                                            extractor, extractor_version, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, '1', ?)""",
-                (version_id, document_id, tree_hash, raw_artifact_id, raw_sha256, extractor_name, now),
-            )
             _store_sections(conn, version_id, sections)
             if raw_artifact_id is not None:
                 conn.execute(
@@ -222,11 +227,6 @@ def ingest_text(
             )
             if changed.rowcount != 1:
                 raise DocumentConflict("document head changed during publication")
-        elif source_locator is not None:
-            conn.execute(
-                "UPDATE documents SET source_locator = ? WHERE document_id = ? AND source_locator IS NULL",
-                (source_locator, document_id),
-            )
         if legacy is not None and alias is None:
             conn.execute(
                 """INSERT INTO legacy_doc_ids(project, owner, id_kind, legacy_id, document_id, version_id)

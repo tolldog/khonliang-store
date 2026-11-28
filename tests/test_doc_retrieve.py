@@ -88,7 +88,10 @@ def test_pinned_cite_verifies_exact_quote_and_trims_optional_context(conn, stora
     args = dict(mode="cite", project="project", version_id=old["version_id"], body_hash=row["body_hash"],
                 anchor=docindex.QuoteAnchor(exact, "pre ", " post", (99, 99 + len(exact.encode()))).to_wire())
     full = retrieve(conn, **args, budget=4000)
-    assert "source_locator" not in full  # The metadata at the current head isn't pinned.
+    pinned_locator, = conn.execute(
+        "SELECT source_locator FROM doc_versions WHERE version_id = ?", (old["version_id"],),
+    ).fetchone()
+    assert full["source_locator"] == pinned_locator
     assert full["start_byte"] == len("α pre ".encode())
     assert full["end_byte"] - full["start_byte"] == len(exact.encode())
     assert full["exact"] == exact and full["handle"]["version_id"] == old["version_id"]
