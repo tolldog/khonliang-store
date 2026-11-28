@@ -3,6 +3,10 @@
 Ingest -> indexed search -> outline -> one section -> verified citation; a second version
 moves the head while a citation pinned to the first version still verifies.
 """
+import sqlite3
+from contextlib import closing
+from hashlib import sha256
+
 import pytest
 
 pytest.importorskip("khonliang_bus.docindex")
@@ -36,11 +40,11 @@ def _create(text, key):
     return {"kind": "paper", "title": "Notes", "content": text, "producer": "researcher",
             "idempotency_key": key,
             "document": {"project": "khonliang", "owner": "researcher", "title": "Notes",
-                         "media_type": "text/markdown", "legacy_id": "entry-1"}}
+                         "media_type": "text/markdown", "legacy_id": "entry-1", "source_locator": "paper:entry-1"}}
 
 
 @pytest.mark.asyncio
-async def test_real_storage_round_trip_and_pinned_citation(store_agent):
+async def test_real_storage_round_trip_and_pinned_citation(store_agent, tmp_path):
     v1 = await store_agent.call("artifact_create", _create(DOC_V1, "v1"))
     doc_id, ver1 = v1["document_id"], v1["version_id"]
 
@@ -69,6 +73,44 @@ async def test_real_storage_round_trip_and_pinned_citation(store_agent):
             "body_hash": top["handle"]["body_hash"], "anchor": anchor, "budget_chars": 2000}
     first = await store_agent.call("artifact_excerpt", cite)
     assert "error" not in first, first
+
+    normalized = DOC_V1.replace("\r\n", "\n")
+    db_path = tmp_path / "artifacts.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        packs = conn.execute("SELECT pack_key, size FROM packs ORDER BY pack_key").fetchall()
+        locations = conn.execute("SELECT * FROM blob_locations ORDER BY body_hash").fetchall()
+
+    raw_revision = await store_agent.call("artifact_create", _create(normalized, "normalized"))
+    assert raw_revision["document_id"] == doc_id and raw_revision["version_id"] != ver1
+    normalized_id = raw_revision["version_id"]
+    assert (await store_agent.call("artifact_create", _create(normalized, "normalized")))["version_id"] == normalized_id
+    with closing(sqlite3.connect(db_path)) as conn:
+        rows = conn.execute(
+            "SELECT version_id, tree_hash, raw_artifact_id, raw_sha256 FROM doc_versions",
+        ).fetchall()
+        bindings = {version: (tree, artifact, digest) for version, tree, artifact, digest in rows}
+        assert len(bindings) == 2
+        assert bindings[ver1][0] == bindings[normalized_id][0]
+        assert bindings[ver1][1:] == (v1["id"], sha256(DOC_V1.encode()).hexdigest())
+        assert bindings[normalized_id][1:] == (raw_revision["id"], sha256(normalized.encode()).hexdigest())
+        assert conn.execute("SELECT pack_key, size FROM packs ORDER BY pack_key").fetchall() == packs
+        assert conn.execute("SELECT * FROM blob_locations ORDER BY body_hash").fetchall() == locations
+        assert conn.execute("SELECT head_version_id FROM documents").fetchone() == (normalized_id,)
+        assert set(conn.execute("SELECT DISTINCT version_id, active FROM doc_search_rows")) == {
+            (ver1, 0), (normalized_id, 1),
+        }
+        assert set(conn.execute("SELECT artifact_id, holder FROM artifact_holds")) == {
+            (v1["id"], f"store:doc-version:{ver1}"),
+            (raw_revision["id"], f"store:doc-version:{normalized_id}"),
+        }
+
+    hits = await store_agent.call("artifact_grep", {"mode": "indexed", "query": "citation",
+                                                    "document_id": doc_id, "budget_chars": 2000})
+    assert hits["hits"] and {hit["handle"]["version_id"] for hit in hits["hits"]} == {normalized_id}
+    pinned = await store_agent.call("artifact_excerpt", cite)
+    assert pinned["handle"]["version_id"] == ver1
+    assert pinned["exact"] == "pins the exact version"
+    assert pinned["source_locator"] == "paper:entry-1"
 
     v2 = await store_agent.call("artifact_create", _create(DOC_V2, "v2"))
     assert v2["document_id"] == doc_id and v2["version_id"] != ver1

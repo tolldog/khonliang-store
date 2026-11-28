@@ -31,7 +31,8 @@ class FakeStorage:
                 title TEXT, source_locator TEXT, media_type TEXT, head_version_id TEXT,
                 created_at REAL, updated_at REAL);
             CREATE TABLE IF NOT EXISTS doc_versions(version_id TEXT PRIMARY KEY, document_id TEXT, tree_hash TEXT,
-                raw_artifact_id TEXT, raw_sha256 TEXT, extractor TEXT, extractor_version TEXT, created_at REAL);
+                raw_artifact_id TEXT, raw_sha256 TEXT, extractor TEXT, extractor_version TEXT,
+                source_locator TEXT, created_at REAL);
             CREATE TABLE IF NOT EXISTS doc_sections(version_id TEXT, ordinal INTEGER, parent_ordinal INTEGER, level INTEGER,
                 heading TEXT, heading_path_json TEXT, sibling_ordinal INTEGER, body_hash TEXT,
                 subtree_hash TEXT, body_bytes INTEGER, subtree_bytes INTEGER, PRIMARY KEY(version_id, ordinal));
@@ -79,8 +80,9 @@ class FakeStorage:
         created = conn.execute("SELECT 1 FROM doc_versions WHERE version_id = ?", (version_id,)).fetchone() is None
         if created:
             raw_hash = sha256(raw).hexdigest()
-            conn.execute("INSERT INTO doc_versions VALUES (?, ?, ?, ?, ?, ?, '1', 1)",
-                         (version_id, document_id, root, raw_artifact_id or f"art_{raw_hash[:12]}", raw_hash, extractor))
+            conn.execute("INSERT INTO doc_versions VALUES (?, ?, ?, ?, ?, ?, '1', ?, 1)",
+                         (version_id, document_id, root, raw_artifact_id or f"art_{raw_hash[:12]}",
+                          raw_hash, extractor, source_locator))
             paths = {section.path: ordinal for ordinal, section in enumerate(sections)}
             for ordinal, section in enumerate(sections):
                 segment = section.path[-1] if section.path else None
