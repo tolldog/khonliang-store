@@ -488,7 +488,8 @@ class StoreAgent(BaseAgent):
                 "content, duplicate id). Only works against a "
                 "write-capable backend — the default bus-backed "
                 "backend is read-only and rejects with a clear "
-                "error envelope.",
+                "error envelope. Document publication also returns document_id, "
+                "version_id, created and republished (an existing version became head again).",
                 {
                     "kind": {"type": "string", "required": True},
                     "title": {"type": "string", "required": True},
@@ -1554,7 +1555,7 @@ def _document_create_callback(document: Any, content: str):
             )
         except (DocumentResponseError, storage.DocumentError) as exc:
             raise _AuthorityError(exc.code, str(exc)) from exc
-        result.update(document_id=indexed["document_id"], version_id=indexed["version_id"])
+        result.update({field: indexed[field] for field in ("document_id", "version_id", "created", "republished")})
 
     return publish, media_type
 

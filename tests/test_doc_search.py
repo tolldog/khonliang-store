@@ -94,14 +94,16 @@ class FakeStorage:
                     json.dumps([asdict(part) for part in section.path]), segment.ordinal if segment else 0,
                     section.section_hash, section.tree_hash, len(section.body), subtree_bytes,
                 ))
+        if version_id != previous:
             assert conn.execute("UPDATE documents SET head_version_id=? WHERE document_id=? AND head_version_id IS ?",
                                 (version_id, document_id, previous)).rowcount == 1
         if key is not None:
             conn.execute("INSERT OR IGNORE INTO legacy_doc_ids VALUES (?, ?, ?, ?, ?, ?)",
                          (project, owner, *key, document_id, version_id))
-        if created and on_version_published is not None:
+        if version_id != previous and on_version_published is not None:
             on_version_published(conn, version_id, previous)
-        return dict(document_id=document_id, version_id=version_id, tree_hash=root, sections=len(sections), created=created)
+        return dict(document_id=document_id, version_id=version_id, tree_hash=root, sections=len(sections),
+                    created=created, republished=not created and version_id != previous)
 
     def read_body(self, conn, body_hash):
         self.reads.append(body_hash)
@@ -165,11 +167,10 @@ def test_ranked_fts_heading_weight_unicode_stable_scope(conn, storage):
     assert storage.reads == []
 
 
-def test_current_search_index_deactivates_and_retries_do_not_move_head(conn, storage):
+def test_current_search_index_deactivates_and_reactivates_republished_versions(conn, storage):
     old = publish(conn, storage, "# Old\nobsolete needle\n")
     new = publish(conn, storage, "# New\ncurrent needle\n")
     assert new["document_id"] == old["document_id"]
-    assert not publish(conn, storage, "# Old\nobsolete needle\n")["created"]
     assert fts.search(conn, "obsolete", project="project")["hits"] == []
     hits = fts.search(conn, "needle", project="project")["hits"]
     assert [hit["handle"]["version_id"] for hit in hits] == [new["version_id"]]
@@ -179,6 +180,13 @@ def test_current_search_index_deactivates_and_retries_do_not_move_head(conn, sto
         fts.index_version(conn, new["version_id"])
     assert fts.search(conn, "needle", project="project")["hits"] == hits
     assert storage.manifest(conn, old["version_id"])[1]["heading"] == "Old"
+    again = publish(conn, storage, "# Old\nobsolete needle\n")
+    assert again == old | {"created": False, "republished": True}
+    assert fts.search(conn, "current", project="project")["hits"] == []
+    hits = fts.search(conn, "needle", project="project")["hits"]
+    assert [hit["handle"]["version_id"] for hit in hits] == [old["version_id"]]
+    with conn:
+        conn.execute("INSERT INTO doc_fts(doc_fts, rank) VALUES ('integrity-check', 1)")
 
 
 def test_search_serialized_budget_and_typed_errors(conn, storage):

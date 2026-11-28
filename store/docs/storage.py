@@ -36,6 +36,7 @@ class IngestResult(TypedDict):
     tree_hash: str
     sections: int
     created: bool
+    republished: bool
 
 
 @contextmanager
@@ -116,9 +117,9 @@ def ingest_text(
 
     A string legacy ID denotes a source locator alias, while an ``('artifact', id)``
     alias denotes a specific import and cannot be rebound. Versions bind the tree
-    to its raw checksum, extraction recipe and source locator. Retrying an older
-    binding returns that version without moving a newer head.
-    The optional hook receives (conn, new version, previous head) before commit.
+    to its raw checksum, extraction recipe and source locator. A fresh ingest
+    can republish an existing binding. The optional hook receives (conn, new
+    head, previous head) before commit, and runs only when the head changes.
     """
     if not all(isinstance(value, str) and value.strip() for value in (project, owner)):
         raise DocumentInvalid("project and owner are required")
@@ -212,13 +213,10 @@ def ingest_text(
                     break
             _store_bodies(conn, data_dir, sections, now)
             _store_sections(conn, version_id, sections)
-            if raw_artifact_id is not None:
-                conn.execute(
-                    """INSERT INTO artifact_holds(artifact_id, holder, reason, created_at)
-                       VALUES (?, ?, 'document version source', ?)
-                       ON CONFLICT(artifact_id, holder) DO UPDATE SET expires_at = NULL""",
-                    (raw_artifact_id, f"store:doc-version:{version_id}", now),
-                )
+        if raw_artifact_id is not None:
+            _bind_raw_source(conn, version_id, raw_artifact_id, now)
+        head_changed = version_id != previous_head
+        if head_changed:
             changed = conn.execute(
                 """UPDATE documents SET head_version_id = ?, title = ?,
                        source_locator = coalesce(?, source_locator), media_type = ?, updated_at = ?
@@ -233,10 +231,24 @@ def ingest_text(
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (project, owner, *legacy, document_id, version_id),
             )
-        if created and on_version_published is not None:
+        if head_changed and on_version_published is not None:
             on_version_published(conn, version_id, previous_head)
     return {"document_id": document_id, "version_id": version_id, "tree_hash": tree_hash,
-            "sections": len(sections), "created": created}
+            "sections": len(sections), "created": created, "republished": head_changed and not created}
+
+
+def _bind_raw_source(conn: sqlite3.Connection, version_id: str, artifact_id: str, now: float) -> None:
+    added = conn.execute(
+        """INSERT INTO doc_version_sources(version_id, raw_artifact_id) VALUES (?, ?)
+           ON CONFLICT(version_id, raw_artifact_id) DO NOTHING""", (version_id, artifact_id),
+    )
+    if added.rowcount == 1:
+        conn.execute(
+            """INSERT INTO artifact_holds(artifact_id, holder, reason, created_at)
+               VALUES (?, ?, 'document version source', ?)
+               ON CONFLICT(artifact_id, holder) DO UPDATE SET expires_at = NULL""",
+            (artifact_id, f"store:doc-version:{version_id}", now),
+        )
 
 
 def _store_bodies(

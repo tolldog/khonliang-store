@@ -289,20 +289,22 @@ class LocalArtifactStore(ArtifactBackend):
             digest = _request_hash("create", fields)
         with self._write_transaction() as conn:
             if key is not None and (old := _retry_binding(conn, key, digest)) is not None:
+                if on_create is not None:
+                    # Publication's result belongs to this operation, not the
+                    # current document head. Replaying must never run the hook.
+                    saved = old["publication_result_json"]
+                    if saved is None:
+                        raise _AuthorityError("unavailable", "stored publication result is missing")
+                    return json.loads(saved)
                 existing = conn.execute(
                     f"SELECT {_METADATA_COLUMNS} FROM artifacts WHERE id = ?", (old["artifact_id"],),
                 ).fetchone()
                 if existing is not None:
                     if hold is not None:
                         self._put_hold(conn, old["artifact_id"], **hold)
-                    result = _row_to_dict(existing)
-                    if on_create is not None:
-                        on_create(conn, result)
-                    return result
+                    return _row_to_dict(existing)
                 if hold is not None:
                     raise _AuthorityError("not_found", "cannot attach a hold to a retired artifact")
-                if on_create is not None:
-                    raise _AuthorityError("not_found", "cannot index a retired artifact")
                 # Keys may outlive their payloads. Reconstruct the original
                 # create response from this identical retry, not a new row.
                 return _row_to_dict(_metadata_fields(replace(
@@ -320,6 +322,11 @@ class LocalArtifactStore(ArtifactBackend):
                 self._put_hold(conn, artifact.id, **hold)
             if on_create is not None:
                 on_create(conn, result)
+                if key is not None:
+                    conn.execute(
+                        "UPDATE artifact_idempotency SET publication_result_json = ? WHERE key = ?",
+                        (json.dumps(result, separators=(",", ":")), key),
+                    )
             return result
 
     async def import_rows(
@@ -1099,7 +1106,8 @@ def _request_hash(operation: str, fields: Any) -> str:
 
 def _retry_binding(conn, key: str, digest: str) -> sqlite3.Row | None:
     row = conn.execute(
-        "SELECT artifact_id, request_sha256, created_at FROM artifact_idempotency WHERE key = ?", (key,),
+        """SELECT artifact_id, request_sha256, created_at, publication_result_json
+           FROM artifact_idempotency WHERE key = ?""", (key,),
     ).fetchone()
     if row is not None and row["request_sha256"] != digest:
         raise _AuthorityError("conflict", "idempotency key reused for a different request")
@@ -1108,7 +1116,8 @@ def _retry_binding(conn, key: str, digest: str) -> sqlite3.Row | None:
 
 def _remember_request(conn, key, producer, artifact_id, digest, now) -> None:
     conn.execute(
-        "INSERT INTO artifact_idempotency VALUES (?, ?, ?, ?, ?)",
+        """INSERT INTO artifact_idempotency(key, producer, artifact_id, request_sha256, created_at)
+           VALUES (?, ?, ?, ?, ?)""",
         (key, producer, artifact_id, digest, now),
     )
 
