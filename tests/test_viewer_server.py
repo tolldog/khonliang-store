@@ -67,8 +67,11 @@ def test_unknown_session_returns_404():
     assert ei.value.code == 404
 
 
-def test_healthz():
-    server = _start_localhost_viewer()
+@pytest.mark.parametrize("host", [None, "", "   "])
+def test_healthz_defaults_to_loopback(host):
+    server = viewer_server.ensure_server(host=host)
+    assert server._server.server_address == ("127.0.0.1", server.port)
+    assert server.base_url == f"http://127.0.0.1:{server.port}"
     with urlopen(f"{server.base_url}/healthz", timeout=2) as resp:
         assert resp.status == 200
         assert resp.read() == b"ok"

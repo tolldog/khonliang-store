@@ -42,10 +42,11 @@ abstraction; the same abstraction now serves both
 `BusBackedArtifactStore` (proxy) and `LocalArtifactStore` (own).
 
 Phase 3 viewer (`fr_store_d22556bb`): `display(artifacts,
-layout='tabs')` lazily starts an in-process HTTP viewer,
-pre-fetches artifacts via the same `ArtifactBackend` (in-process
-call, no bus round-trip), and returns a browser URL. Renderers
-are extensible via `@register_renderer("type/x")`.
+layout='tabs')` lazily starts an in-process HTTP viewer on
+loopback (other bind addresses require `viewer.host` in the operator
+config), pre-fetches artifacts via the same `ArtifactBackend`
+(in-process call, no bus round-trip), and returns a browser URL.
+Renderers are extensible via `@register_renderer("type/x")`.
 
 The phase roadmap is complete. New work in this repo is filed as
 fresh FRs — most recently `fr_khonliang-bus-lib_520ce3bf` shipped
