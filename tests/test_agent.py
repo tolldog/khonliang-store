@@ -325,7 +325,7 @@ async def test_artifact_list_passes_error_envelope_through(harness, backend):
     """
     backend.response = {"error": "bus returned HTTP 500"}
     result = await harness.call("artifact_list", {})
-    assert result == {"error": "bus returned HTTP 500"}
+    assert result == {"error": {"code": "unavailable", "message": "bus returned HTTP 500"}}
 
 
 @pytest.mark.asyncio
@@ -362,7 +362,8 @@ async def test_artifact_list_rejects_non_scalar_metadata_value(harness, backend)
         "artifact_list", {"metadata": {"fr_id": ["a", "b"]}},
     )
     assert "error" in result
-    assert "scalar" in result["error"]
+    assert result["error"]["code"] == "invalid"
+    assert "scalar" in result["error"]["message"]
     assert backend.calls == []
 
 
@@ -476,7 +477,7 @@ async def test_artifact_metadata_pulls_id_through(harness, backend):
 @pytest.mark.asyncio
 async def test_artifact_metadata_rejects_missing_id(harness, backend):
     result = await harness.call("artifact_metadata", {})
-    assert result == {"error": "id is required"}
+    assert result == {"error": {"code": "invalid", "message": "id is required"}}
     assert backend.calls == []
 
 
@@ -512,7 +513,7 @@ async def test_artifact_get_rejects_bad_offset(harness, backend):
     different content than the caller asked for.
     """
     result = await harness.call("artifact_get", {"id": "art_a", "offset": "abc"})
-    assert result == {"error": "offset must be an integer"}
+    assert result == {"error": {"code": "invalid", "message": "offset must be an integer"}}
     assert backend.calls == []
 
 
@@ -521,7 +522,7 @@ async def test_artifact_grep_rejects_bad_max_chars(harness, backend):
     result = await harness.call("artifact_grep", {
         "id": "art_a", "pattern": "needle", "max_chars": "wat",
     })
-    assert result == {"error": "max_chars must be an integer"}
+    assert result == {"error": {"code": "invalid", "message": "max_chars must be an integer"}}
     assert backend.calls == []
 
 
@@ -543,7 +544,7 @@ async def test_artifact_head_and_tail(harness, backend):
 @pytest.mark.asyncio
 async def test_artifact_grep_requires_pattern(harness, backend):
     result = await harness.call("artifact_grep", {"id": "art_a"})
-    assert result == {"error": "pattern is required"}
+    assert result == {"error": {"code": "invalid", "message": "pattern is required"}}
     assert backend.calls == []
 
 
@@ -569,7 +570,7 @@ async def test_artifact_excerpt_requires_line_range(harness, backend):
     # Names the missing arg explicitly rather than the previous
     # combined "start_line and end_line are required" message —
     # easier to debug when only one is missing.
-    assert result == {"error": "end_line is required"}
+    assert result == {"error": {"code": "invalid", "message": "end_line is required"}}
     assert backend.calls == []
 
 
@@ -578,7 +579,7 @@ async def test_artifact_excerpt_rejects_non_integer_lines(harness, backend):
     result = await harness.call("artifact_excerpt", {
         "id": "art_a", "start_line": "abc", "end_line": 25,
     })
-    assert result == {"error": "start_line must be an integer"}
+    assert result == {"error": {"code": "invalid", "message": "start_line must be an integer"}}
     assert backend.calls == []
 
 
@@ -595,9 +596,8 @@ async def test_int_args_reject_booleans(harness, backend):
         ("artifact_excerpt", {"id": "art_a", "start_line": True, "end_line": 10}),
     ]:
         result = await harness.call(op, args)
-        assert "must be an integer" in result.get("error", ""), (
-            f"{op} accepted a boolean: {result}"
-        )
+        assert result["error"]["code"] == "invalid"
+        assert "must be an integer" in result["error"]["message"], f"{op} accepted a boolean: {result}"
 
 
 @pytest.mark.asyncio
@@ -607,7 +607,7 @@ async def test_int_args_reject_non_integer_floats(harness, backend):
     float whose ``is_integer()`` is false.
     """
     result = await harness.call("artifact_get", {"id": "art_a", "offset": 1.9})
-    assert result == {"error": "offset must be an integer"}
+    assert result == {"error": {"code": "invalid", "message": "offset must be an integer"}}
     assert backend.calls == []
 
 
@@ -641,16 +641,11 @@ async def test_artifact_excerpt_threads_line_range(harness, backend):
 
 
 @pytest.mark.asyncio
-async def test_read_skills_pass_through_backend_error_envelope(harness, backend):
-    """When the backend returns ``{'error': ...}`` (e.g. 404 from
-    bus or non-JSON response) the handler must surface it
-    verbatim, not swallow it. Lets MCP / bus clients treat it
-    the same way they'd handle a direct bus.artifact_metadata
-    error envelope.
-    """
+async def test_read_skills_type_backend_error_envelope(harness, backend):
+    """Translate backend failures into typed Store skill results."""
     backend.response = {"error": "artifact not found"}
     result = await harness.call("artifact_metadata", {"id": "art_missing"})
-    assert result == {"error": "artifact not found"}
+    assert result == {"error": {"code": "not_found", "message": "artifact not found"}}
 
 
 # -- backend lifecycle --------------------------------------------------------
@@ -746,7 +741,7 @@ async def test_artifact_create_validates_required_fields(harness, backend):
     ]
     for args, expected in cases:
         result = await harness.call("artifact_create", args)
-        assert result == {"error": expected}, f"input={args!r}"
+        assert result == {"error": {"code": "invalid", "message": expected}}, f"input={args!r}"
     # None of these should have reached the backend.
     assert backend.calls == []
 
@@ -762,9 +757,9 @@ async def test_artifact_create_against_read_only_backend_returns_clear_error(har
     result = await harness.call("artifact_create", {
         "kind": "note", "title": "t", "content": "c",
     })
-    assert "error" in result
-    assert "BusBackedArtifactStore" in result["error"]
-    assert "read-only" in result["error"]
+    assert result["error"]["code"] == "unavailable"
+    assert "BusBackedArtifactStore" in result["error"]["message"]
+    assert "read-only" in result["error"]["message"]
 
 
 @pytest.mark.asyncio
