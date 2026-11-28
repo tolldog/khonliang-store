@@ -42,6 +42,7 @@ import asyncio
 import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
@@ -56,6 +57,7 @@ from store.artifacts import (
     operator_import_signature, parse_timestamp, skill_artifact_result,
 )
 from store.composite import CompositeArtifactBackend
+from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 
@@ -79,7 +81,9 @@ _FETCH_CONCURRENCY = 8
 _VIEWER_FETCH_CAP_CHARS = 2_000_000
 
 
-def _build_backend(*, config_path: str, bus_url: str) -> ArtifactBackend:
+def _build_backend(
+    *, config_path: str, bus_url: str, config: dict[str, Any] | None = None,
+) -> ArtifactBackend:
     """Construct the artifact backend from YAML config.
 
     Reads ``[artifacts] backend`` (one of ``bus``, ``local``,
@@ -94,7 +98,11 @@ def _build_backend(*, config_path: str, bus_url: str) -> ArtifactBackend:
     and so the agent process surfaces a clear log line about
     which backend is in use at startup.
     """
-    cfg = _read_artifacts_config(config_path)
+    if config is None:
+        config = _read_store_config(config_path)
+    cfg = config.get("artifacts")
+    if not isinstance(cfg, dict):
+        cfg = {}
     backend_value = _str_or_none(cfg, "backend", config_path)
     backend_kind = (backend_value or "bus").strip().lower()
     if backend_kind == "local":
@@ -143,15 +151,8 @@ def _str_or_none(cfg: dict[str, Any], key: str, config_path: str) -> Optional[st
     return None
 
 
-def _read_artifacts_config(config_path: str) -> dict[str, Any]:
-    """Return the ``artifacts`` mapping from the YAML config, or {}.
-
-    Missing file or missing ``artifacts`` section both yield an
-    empty dict so the default backend kicks in. Config errors are
-    logged at WARNING and treated as "use defaults" — the agent
-    starting up successfully is more valuable than a hard crash on
-    a typo.
-    """
+def _read_store_config(config_path: str) -> dict[str, Any]:
+    """Read the config mapping; missing or unreadable files use safe defaults."""
     if not config_path:
         return {}
     try:
@@ -165,10 +166,17 @@ def _read_artifacts_config(config_path: str) -> dict[str, Any]:
             config_path, exc,
         )
         return {}
-    if not isinstance(data, dict):
-        return {}
-    artifacts = data.get("artifacts")
-    return artifacts if isinstance(artifacts, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_lifecycle_config(section: Any) -> tuple[LifecyclePolicy, float]:
+    if not isinstance(section, dict):
+        return parse_policy(section), 0
+    section = section.copy()
+    schedule = section.pop("schedule_seconds", 0)
+    if type(schedule) not in (int, float) or not 0 <= schedule < math.inf:
+        raise ValueError("lifecycle.schedule_seconds must be a finite nonnegative number")
+    return parse_policy(section), float(schedule)
 
 
 def _resolve_db_path(db_path: Optional[str], config_path: str) -> str:
@@ -245,9 +253,18 @@ class StoreAgent(BaseAgent):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        config = _read_store_config(self.config_path)
+        try:
+            self._lifecycle_policy, self._maintenance_interval = _parse_lifecycle_config(config.get("lifecycle"))
+        except ValueError as exc:
+            logger.warning("invalid Store lifecycle config in %s: %s", self.config_path, exc)
+            self._lifecycle_policy, self._maintenance_interval = None, 0
+        self._maintenance_stop = asyncio.Event()
+        self._maintenance_task: asyncio.Task[None] | None = None
         self._backend: ArtifactBackend = _build_backend(
             config_path=self.config_path,
             bus_url=self.bus_url,
+            config=config,
         )
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
@@ -264,6 +281,46 @@ class StoreAgent(BaseAgent):
         self._backend = backend
         return previous
 
+    async def start(self) -> None:
+        if self._maintenance_interval and self._local_authority() is not None:
+            self._maintenance_stop.clear()
+            self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
+        try:
+            await super().start()
+        finally:
+            await self._stop_maintenance()
+
+    async def _scheduled_maintenance(self) -> None:
+        policy = self._lifecycle_policy
+        if policy is None:
+            return
+        action = "sweep" if policy.enforce else "report"
+        while not self._maintenance_stop.is_set():
+            try:
+                await asyncio.wait_for(self._maintenance_stop.wait(), self._maintenance_interval)
+                return
+            except TimeoutError:
+                pass
+            if self._maintenance_stop.is_set():
+                return
+            report = await self.handle_store_maintenance({"action": action, "dry_run": not policy.enforce})
+            if "error" in report:
+                logger.warning("scheduled Store maintenance failed: %s", report["error"]["message"])
+            else:
+                logger.info(
+                    "scheduled Store maintenance %s: %d candidates, %d actions applied",
+                    action, len(report["candidates"]), report["deleted"],
+                )
+
+    async def _stop_maintenance(self) -> None:
+        # Stop waiting immediately but let an in-flight SQLite transaction finish
+        # before shutdown closes the backend connection.
+        self._maintenance_stop.set()
+        task = self._maintenance_task
+        if task is not None:
+            await task
+            self._maintenance_task = None
+
     async def shutdown(self) -> None:
         """Tear down: close the artifact backend before disconnecting.
 
@@ -276,6 +333,7 @@ class StoreAgent(BaseAgent):
         backends), so we can call it directly without dynamic
         lookup or shape guessing.
         """
+        await self._stop_maintenance()
         try:
             await self._backend.close()
         except Exception as exc:  # noqa: BLE001
@@ -506,6 +564,14 @@ class StoreAgent(BaseAgent):
                 "artifact_distill_many",
                 "Persist a bounded handoff digest of several Store artifacts in the supplied order.",
                 {"ids": {"type": "array", "required": True}, **_distill_parameters(8000)},
+            ),
+            Skill(
+                "store_maintenance",
+                "Report Store lifecycle candidates and reasons, or sweep them when enforcement is enabled. Defaults to dry run.",
+                {
+                    "action": {"type": "string", "enum": ["report", "sweep"], "default": "report"},
+                    "dry_run": {"type": "boolean", "default": True},
+                },
             ),
             Skill(
                 "artifact_migrate_from_bus",
@@ -865,6 +931,22 @@ class StoreAgent(BaseAgent):
             return await local.distill_many(ids, **_distill_args(args, 8000))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+
+    @handler("store_maintenance")
+    async def handle_store_maintenance(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = args.get("action", "report")
+        dry_run = args.get("dry_run", True)
+        if action not in ("report", "sweep"):
+            return artifact_error("invalid", "action must be report or sweep")
+        if type(dry_run) is not bool:
+            return artifact_error("invalid", "dry_run must be a boolean")
+        policy = self._lifecycle_policy
+        if policy is None:
+            return artifact_error("unavailable", "invalid Store lifecycle configuration")
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        return await local.maintenance(policy, action, dry_run)
 
     # -- artifact migration ----------------------------------------------
 

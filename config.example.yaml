@@ -32,6 +32,7 @@ artifacts:
 # A row's absolute TTL overrides ttl_seconds; max_age_seconds is a separate cap.
 lifecycle:
   enforce: false
+  schedule_seconds: 0  # Off at 0; otherwise report at this interval, or sweep when enforce is true.
   idempotency_ttl_seconds: 86400  # Minimum 24 hours, even if an artifact is deleted sooner.
   rules:
     tool_result: {class: transient, ttl_seconds: 604800}
