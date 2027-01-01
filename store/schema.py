@@ -212,7 +212,21 @@ _TYPED_DISTILL = (
     """CREATE INDEX idx_distill_job_items_pending ON distill_job_items(retry_at, job_id, item)
        WHERE artifact_id IS NULL AND error_json IS NULL""",
 )
-_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL)
+
+
+def artifact_source_blob_sql(column: str) -> str:
+    """JSON expression for Store SQL, including safe reads of legacy rows."""
+    return f"CASE WHEN json_valid({column}) THEN json_extract({column}, '$.source_blob') END"
+
+
+_SOURCE_BLOB = artifact_source_blob_sql("metadata")
+_DERIVED_BLOB_DOCUMENTS = (
+    f"""CREATE INDEX idx_artifacts_source_blob ON artifacts(({_SOURCE_BLOB}))
+        WHERE ({_SOURCE_BLOB}) IS NOT NULL""",
+)
+_MIGRATIONS = (
+    _LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL, _DERIVED_BLOB_DOCUMENTS,
+)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

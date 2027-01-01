@@ -11,6 +11,7 @@ from typing import Any
 
 from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
+from store.schema import artifact_source_blob_sql
 
 
 _SCHEMA = """
@@ -114,11 +115,11 @@ def _fts_error(exc: sqlite3.OperationalError) -> None:
 
 
 def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
-                snippet: bool = False, plan: FuzzyQuery | None = None, deduplicate_pages: bool = False):
+                snippet: bool = False, plan: FuzzyQuery | None = None, blob_hits: bool = False):
     """Yield top rows and optional OCR match information, without scoring raw text in Python."""
     preview = ", substr(snippet(doc_fts, -1, '[', ']', '…', 16), 1, 320)" if snippet or plan is not None else ""
     try:
-        if plan is None and not deduplicate_pages:
+        if plan is None and not blob_hits:
             rows = conn.execute(
                 f"SELECT {columns}{preview} FROM {joins} {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*args, limit, offset),
@@ -130,16 +131,21 @@ def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
         match_order = "relevance, sort_document, sort_ordinal"
         projections = """doc_fts.rowid AS match_rowid, d.document_id AS sort_document,
                          s.ordinal AS sort_ordinal, bm25(doc_fts, 4.0, 1.0) AS relevance"""
-        if deduplicate_pages:
-            projections += ", d.created_at AS registration_time, d.rowid AS registration_order"
-            # Run the full MATCH once, then choose the earliest registration
-            # among the matching, filtered rows for each raw page.
-            representatives = """, representatives AS (
+        if blob_hits:
+            match_order += ", body_hash"
+            projections += """, rd.created_at AS registration_time, rd.rowid AS registration_order,
+                                  a.rowid AS derived_order"""
+            strengths = "coverage DESC, exact_count DESC, " if plan is not None else ""
+            # Separate the OCR page and derived document namespaces. For a
+            # derived document keep its highest-ranked matching section.
+            representatives = f""", representatives AS (
                 SELECT matches.*, row_number() OVER (
-                    PARTITION BY body_hash, heading ORDER BY registration_time, registration_order
-                ) AS page_rank FROM matches
+                    PARTITION BY body_hash, derived_kind IS NOT NULL,
+                                 CASE WHEN derived_kind IS NULL THEN heading ELSE document_id END
+                    ORDER BY registration_time, registration_order, {strengths}relevance, sort_ordinal, derived_order DESC
+                ) AS hit_rank FROM matches
             )"""
-            qualifying = "representatives WHERE page_rank = 1"
+            qualifying = "representatives WHERE hit_rank = 1"
         else:
             representatives = ""
             qualifying = "matches"
@@ -152,7 +158,7 @@ def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
                 (*args, limit, offset),
             )
             for row in rows:
-                yield row[:-7], {}
+                yield row[:-8], {}
             return
 
         # Count matching term groups from FTS postings. Long sections and
@@ -163,7 +169,8 @@ def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
         marker = secrets.token_hex(12)
         start, end = f"\x1f{marker}", f"\x1e{marker}"
         openings = re.compile(re.escape(start) + "(.+?)" + re.escape(end))
-        materialize = "MATERIALIZED " if deduplicate_pages else ""
+        materialize = "MATERIALIZED " if blob_hits else ""
+        blob_tiebreak = ", ranked.body_hash" if blob_hits else ""
         rows = conn.execute(
             f"""WITH matches AS {materialize}(
                     SELECT {columns}, {projections}, {score} AS coverage, {score} AS exact_count
@@ -176,11 +183,11 @@ def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
                 FROM ranked CROSS JOIN doc_fts ON doc_fts.rowid = ranked.match_rowid
                 WHERE doc_fts MATCH ?
                 ORDER BY ranked.coverage DESC, ranked.exact_count DESC, ranked.relevance,
-                         ranked.sort_document, ranked.sort_ordinal""",
+                         ranked.sort_document, ranked.sort_ordinal{blob_tiebreak}""",
             (*plan.groups, *plan.exact, *args, limit, offset, start, end, start, end, plan.match),
         )
         # Only the paginated rowids are re-matched for spelling highlights.
-        trailing = 14 if deduplicate_pages else 11
+        trailing = 15 if blob_hits else 11
         for row in rows:
             coverage, exact, heading, body, excerpt = row[-5:]
             yield (*row[:-trailing], excerpt), plan.describe(heading, body, openings=openings,
@@ -224,11 +231,10 @@ def search_blobs(
             raise DocumentResponseError("invalid", "invalid blob search cursor")
         offset = int(suffix)
 
-    columns = "r.body_hash, d.document_id, d.title, r.kind"
-    joins = """blob_registrations r JOIN documents d USING(document_id) JOIN blobs b USING(body_hash)"""
+    joins = """blob_registrations r JOIN documents rd USING(document_id) JOIN blobs b USING(body_hash)"""
 
     clauses, args = [], []
-    for column, value in (("d.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("d.media_type", mime)):
+    for column, value in (("rd.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("rd.media_type", mime)):
         if value is not None:
             clauses.append(f"{column} = ?")
             args.append(value)
@@ -240,24 +246,39 @@ def search_blobs(
         # Use unescaped Unicode like stored metadata, including nested objects.
         args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
-    order = "d.document_id"
+    order = "rd.document_id"
+    columns = "b.body_hash, rd.document_id, rd.title, r.kind"
     if query is not None:
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
             return {"hits": [], "truncated": False}
-        columns += ", d.head_version_id, s.heading"
-        joins += """
-            JOIN doc_versions v ON v.version_id = d.head_version_id AND v.raw_sha256 = r.body_hash
-            JOIN doc_sections s ON s.version_id = v.version_id AND s.page_metadata_json IS NOT NULL
-            JOIN doc_search_rows sr ON sr.version_id = s.version_id AND sr.ordinal = s.ordinal AND sr.active = 1
-            JOIN doc_fts ON doc_fts.rowid = sr.rowid"""
-        clauses.append("doc_fts MATCH ?")
+        source = artifact_source_blob_sql("a.metadata")
+        columns = """b.body_hash, d.document_id, d.title, r.kind, v.version_id, s.heading, a.kind AS derived_kind,
+                     CASE WHEN json_valid(a.metadata) THEN
+                         CASE WHEN json_type(a.metadata, '$.page') = 'integer' THEN json_extract(a.metadata, '$.page') END
+                     END AS derived_page"""
+        joins = f"""
+            doc_search_rows sr JOIN doc_fts ON doc_fts.rowid = sr.rowid
+            JOIN doc_versions v ON v.version_id = sr.version_id
+            JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
+            JOIN doc_sections s ON s.version_id = sr.version_id AND s.ordinal = sr.ordinal
+            LEFT JOIN doc_version_sources sources ON sources.version_id = v.version_id
+                                                  AND s.page_metadata_json IS NULL
+            LEFT JOIN artifacts a ON a.id = sources.raw_artifact_id
+                                  AND substr(({source}), 1, 5) = 'blob_'
+            JOIN blobs b ON b.media_json IS NOT NULL AND substr(b.body_hash, 1, 24) = CASE
+                WHEN s.page_metadata_json IS NOT NULL THEN substr(v.raw_sha256, 1, 24)
+                ELSE substr(({source}), 6) END
+            JOIN blob_registrations r ON r.body_hash = b.body_hash
+                                     AND (a.id IS NOT NULL OR r.document_id = d.document_id)
+            JOIN documents rd ON rd.document_id = r.document_id"""
+        clauses.extend(("sr.active = 1", "doc_fts MATCH ?", "(a.id IS NOT NULL OR v.raw_sha256 = b.body_hash)"))
         args.append(plan.match if plan else query)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     hits = []
     counts = {}
     truncated = False
     rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
-                       snippet=query is not None, plan=plan, deduplicate_pages=query is not None)
+                       snippet=query is not None, plan=plan, blob_hits=query is not None)
     for (digest, doc, title, blob_kind, *match), description in rows:
         if len(hits) == limit:
             truncated = True
@@ -265,8 +286,14 @@ def search_blobs(
         hit = {"blob_id": f"blob_{digest[:24]}", "document_id": doc, "title": title, "kind": blob_kind,
                **description}
         if match:
-            version, heading, snippet = match
-            hit.update(version_id=version, page=int(heading.removeprefix("Page ")))
+            version, heading, derived_kind, derived_page, snippet = match
+            if derived_kind is not None:
+                hit.update(version_id=version, derived_kind=derived_kind,
+                           page=derived_page if type(derived_page) is int and derived_page > 0 else None,
+                           snippet=snippet or "")
+                hit.setdefault("match", "exact")
+            else:
+                hit.update(version_id=version, page=int(heading.removeprefix("Page ")))
             if project is None:
                 if digest not in counts:
                     counts[digest] = conn.execute(

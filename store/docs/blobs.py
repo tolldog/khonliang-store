@@ -32,6 +32,8 @@ from urllib.parse import urljoin, urlsplit
 
 from PIL import Image
 
+from store.schema import artifact_source_blob_sql
+
 from . import DocumentConflict, DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from . import extractions, media, storage
 from .packs import prepare_file_pack, restore_file_pack
@@ -550,10 +552,27 @@ class BlobStore:
             if remaining < 0:
                 raise budget_error()
             extractions.append(item)
+        derived = []
+        source = artifact_source_blob_sql("a.metadata")
+        for doc, kind, model, created_at in conn.execute(
+            f"""SELECT document_id, kind, model, created_at FROM (
+                    SELECT d.document_id, a.kind, json_extract(a.metadata, '$.model') AS model, d.created_at,
+                           row_number() OVER (PARTITION BY d.document_id ORDER BY a.rowid DESC) AS choice
+                    FROM artifacts a JOIN doc_version_sources s ON s.raw_artifact_id = a.id
+                    JOIN doc_versions v USING(version_id)
+                    JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
+                    WHERE ({source}) = ?
+                ) WHERE choice = 1 ORDER BY created_at, document_id""", (blob_id,),
+        ):
+            item = {"document_id": doc, "kind": kind, "model": model, "created_at": created_at}
+            remaining -= wire_size(item)
+            if remaining < 0:
+                raise budget_error()
+            derived.append(item)
         return _bounded({"blob_id": blob_id, "sha256": digest, "size": size, "mime": info["mime"],
                          "page_count": info["page_count"], "width": info["width"], "height": info["height"],
                          "exif": info["exif"], "pdf_info": info["pdf_info"], "sensitivity": sensitivity,
-                         "registrations": registrations, "extractions": extractions,
+                         "registrations": registrations, "extractions": extractions, "derived": derived,
                          "page_hashes_count": conn.execute("SELECT count(*) FROM blob_page_hashes WHERE body_hash = ?",
                                                            (digest,)).fetchone()[0]})
 
