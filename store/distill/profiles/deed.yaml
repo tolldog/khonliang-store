@@ -1,5 +1,5 @@
 name: deed
-version: 2
+version: 3
 description: "A conveyance of land, including deeds and mortgages."
 classify_hints: ["grantor","grantee","conveys","consideration","warranty deed","quitclaim","township","metes and bounds"]
 schema:
@@ -68,7 +68,12 @@ schema:
     page: {$ref: '#/$defs/fact'}
     instrument_number: {$ref: '#/$defs/fact'}
     notary_justice_of_peace: {$ref: '#/$defs/fact'}
+    attesting_witnesses: {type: array, items: {$ref: '#/$defs/fact'}}
     marks: {type: array, items: {$ref: '#/$defs/fact'}}
+    taxation_entry_date: {$ref: '#/$defs/fact'}
+    auditor: {$ref: '#/$defs/fact'}
+    recorder: {$ref: '#/$defs/fact'}
+    recorder_deputy: {$ref: '#/$defs/fact'}
   $defs:
     fact:
       anyOf:
@@ -87,7 +92,7 @@ schema:
                 page: {type: integer, minimum: 1}
                 start: {type: integer, minimum: 0}
                 end: {type: integer, minimum: 1}
-prompt: "Separate grantors, their spouses, and grantees. Preserve the stated tract and call order. Distinguish signing, acknowledgment, and filing."
+prompt: "Separate grantors, their spouses, and grantees. Preserve the stated tract and call order. Distinguish signing, acknowledgment, and filing. Capture the recording trail when present: the date entered for taxation and the auditor who entered it, the recorder (often abbreviated RDC or Recorder) and any deputy who filed it, and attesting witnesses. For a signature by mark (e.g. 'his x mark'), record the quoted signature in marks."
 examples:
   - text: "By warranty deed, Ada Fen conveys to Noel Reed."
     output: {"instrument_type":{"value":"warranty deed","evidence":"warranty deed"},"grantees":[{"name":{"value":"Noel Reed","evidence":"conveys to Noel Reed"}}]}
