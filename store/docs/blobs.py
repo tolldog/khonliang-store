@@ -959,7 +959,7 @@ class BlobStore:
             return result
 
     def extraction(self, conn, *, extractor, extractor_version, pages=None, blob_id=None, document_id=None,
-                   version_id=None):
+                   version_id=None, include_review_corrections=True):
         _str(extractor, "extractor", 128)
         _str(extractor_version, "extractor_version", 128)
         doc, digest, _, locator, count = self._target(conn, blob_id, document_id, version_id)
@@ -992,5 +992,14 @@ class BlobStore:
             sections.append({"page_no": number, "ordinal": ordinal, "body_hash": digest})
         if not records:
             raise DocumentNotFound("requested pages not found in extraction")
+        if include_review_corrections and (flagged := {item["page_no"] for item in records if item.get("needs_review")}):
+            # Keep OCR text and word offsets intact. Corrections apply only to
+            # the exact OCR page judged.
+            from store.review.ocr import corrections
+
+            applied = corrections(conn, version, flagged)
+            for item in records:
+                if item["page_no"] in applied:
+                    item["review_correction"] = applied[item["page_no"]]
         return _bounded({"document_id": doc, "version_id": version, "created": False, "created_at": created_at,
                          "model": selected.model, "sections": sections, "pages": records})

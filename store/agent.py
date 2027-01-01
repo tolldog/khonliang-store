@@ -48,7 +48,7 @@ import re
 import sqlite3
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
@@ -67,8 +67,13 @@ from store.docs.retrieve import DocumentResponseError, budget_error, error_respo
 from store.docs.search import index_version, search, search_blobs
 from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
+from store.review.delivery import Delivery
+from store.review.items import Stale
+from store.review.ledger import Ledger
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
-from store.viewer.server import blob_url, set_blob_provider
+from store.viewer.review_site import ReviewSite
+from store.viewer.server import ViewerServer, blob_url, set_blob_provider
+from store.viewer.state import SessionRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -248,7 +253,8 @@ def _blob_skills() -> list[Skill]:
         ("doc_publish_extraction", "Publish or accumulate OCR pages for one blob registration.",
          {**extraction, "model": required_string, "pages": {"type": "list", "required": True}}),
         ("doc_extraction_get", "Read previously published OCR pages for the extractor and version.",
-         {**extraction, "pages": {"type": "list"}}),
+         {**extraction, "pages": {"type": "list"},
+          "include_review_corrections": {"type": "boolean", "default": True}}),
     ]
     return [Skill(name, description, args) for name, description, args in specs]
 
@@ -360,6 +366,13 @@ class StoreAgent(BaseAgent):
             )
             viewer_host = None
         self._viewer_host: Optional[str] = viewer_host
+        reviewer = viewer_cfg.get("reviewer")
+        self._reviewer = reviewer.strip() if isinstance(reviewer, str) and len(reviewer) <= 160 else ""
+        if reviewer is not None and not self._reviewer:
+            logger.warning("viewer.reviewer must be a nonempty name (at most 160 characters); review viewer disabled")
+        self._review_server: ViewerServer | None = None
+        self._review_delivery: Delivery | None = None
+        self._review_task: asyncio.Task[None] | None = None
         try:
             blob_config = _parse_blob_config(config.get("blobs"), self.config_path)
         except (OSError, ValueError) as exc:
@@ -392,8 +405,10 @@ class StoreAgent(BaseAgent):
                 self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
         try:
             self._kick_distill_worker()
+            self._start_review_delivery()
             await super().start()
         finally:
+            await self._stop_review()
             await self._stop_distill_worker()
             await self._stop_maintenance()
 
@@ -491,6 +506,7 @@ class StoreAgent(BaseAgent):
         backends), so we can call it directly without dynamic
         lookup or shape guessing.
         """
+        await self._stop_review()
         await self._stop_distill_worker()
         await self._stop_maintenance()
         try:
@@ -505,6 +521,12 @@ class StoreAgent(BaseAgent):
     def register_skills(self) -> list[Skill]:
         return [
             *_blob_skills(),
+            Skill("review_publish", "Push review items into the Store queue as an owner.",
+                  {"items": {"type": "array", "required": True}}),
+            Skill("review_list", "List review items with confidence-band counts, least confident first.",
+                  {"owner_agent": {"type": "string"}, "kind": {"type": "string"}, "band": {"type": "string"},
+                   "status": {"type": "string"}, "offset": {"type": "integer", "default": 0}}),
+            Skill("review_open", "Open the loopback-only reviewer queue for the configured reviewer.", {}),
             Skill(
                 "artifact_list",
                 "List artifact metadata. Filters: session_id, kind, "
@@ -847,6 +869,83 @@ class StoreAgent(BaseAgent):
                 since="0.3.0",
             ),
         ]
+
+    def _start_review_delivery(self) -> Delivery | None:
+        local = self._local_authority()
+        if local is not None and self._review_task is None:
+            delivery = Delivery(Ledger(lambda: self._blob_connection(local)), self.request)
+            self._review_task = asyncio.create_task(delivery.run())
+            self._review_delivery = delivery
+        return self._review_delivery
+
+    async def _stop_review(self) -> None:
+        server, self._review_server = self._review_server, None
+        if server is not None:
+            await asyncio.to_thread(server.shutdown)
+        task, self._review_task = self._review_task, None
+        self._review_delivery = None
+        if task is not None:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
+    @handler("review_publish")
+    async def handle_review_publish(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return artifact_error("unavailable", "review requires a local Store backend")
+
+        def publish():
+            ledger = Ledger(lambda: self._blob_connection(local))
+            try:
+                return {"items": ledger.publish(args.get("items"))}
+            except Stale as exc:
+                return {**artifact_error("stale", str(exc)), "current": exc.current}
+
+        return await local._run_authority(publish)
+
+    @handler("review_list")
+    async def handle_review_list(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return artifact_error("unavailable", "review requires a local Store backend")
+
+        def read():
+            ledger = Ledger(lambda: self._blob_connection(local))
+            return ledger.queue(owner_agent=_optional_string(args, "owner_agent"), kind=_optional_string(args, "kind"),
+                                band_name=_optional_string(args, "band"), status=_optional_string(args, "status"),
+                                offset=_int_arg(args, "offset", 0), include_fields=True)
+
+        return await local._run_authority(read)
+
+    @handler("review_open")
+    async def handle_review_open(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None or not self._reviewer:
+            return artifact_error("unavailable", "review requires a local backend and viewer.reviewer")
+        if self._review_server is None:
+            delivery = self._start_review_delivery()
+            assert delivery is not None
+            loop = asyncio.get_running_loop()
+
+            def artifact(artifact_id):
+                future = asyncio.run_coroutine_threadsafe(self._fetch_for_viewer(artifact_id), loop)
+                try:
+                    content_type, body, _ = future.result(timeout=4)
+                    return content_type, body
+                except (OSError, RuntimeError, ValueError):
+                    future.cancel()
+                    return None
+
+            site = ReviewSite(delivery.ledger, self._reviewer,
+                              wake=lambda: loop.call_soon_threadsafe(delivery.wake.set), get_artifact=artifact)
+            try:
+                server = ViewerServer(host="127.0.0.1", port=0, registry=SessionRegistry(), review=site)
+            except OSError:
+                return artifact_error("unavailable", "could not bind the loopback review viewer")
+            server.start()
+            self._review_server = server
+        return {"url": f"{self._review_server.base_url}/review"}
 
     # -- artifact read skills ---------------------------------------------
 

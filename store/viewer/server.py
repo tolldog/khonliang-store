@@ -30,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from shutil import copyfileobj
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
@@ -40,6 +40,9 @@ from store.docs.media import render_page
 from store.viewer.renderers import render
 from store.viewer.state import SessionRegistry
 from store.viewer.templates import render_session_page
+
+if TYPE_CHECKING:
+    from store.viewer.review_site import ReviewSite
 
 logger = logging.getLogger(__name__)
 
@@ -99,8 +102,12 @@ class ViewerServer:
         port: int,
         registry: SessionRegistry,
         public_host: Optional[str] = None,
+        review: ReviewSite | None = None,
     ) -> None:
+        if review is not None and (host != "127.0.0.1" or public_host not in (None, host)):
+            raise ValueError("Review requires a dedicated 127.0.0.1 listener")
         self.registry = registry
+        self.review = review
         handler_cls = _make_handler(self)
         self._server = ThreadingHTTPServer((host, port), handler_cls)
         # ThreadingHTTPServer spawns a new thread per request and
@@ -326,9 +333,25 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
             logger.debug("viewer http: " + fmt, *args)
 
+        def _allow_review_host(self) -> bool:
+            if server.review is None:
+                return True
+            # Reject browser requests via DNS aliases, even when the alias
+            # resolves to loopback (DNS rebinding). Trust socket peer, not XFF.
+            if (self.headers.get("Host") == f"{server.host}:{server.port}"
+                    and ip_address(self.client_address[0]).is_loopback):
+                return True
+            self._send(403, "text/plain; charset=utf-8", b"review requires loopback")
+            return False
+
         def do_GET(self) -> None:  # noqa: N802 — http.server convention
+            if not self._allow_review_host():
+                return
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
+            if server.review is not None and parts[:1] == ["review"]:
+                server.review.get(self, parts, parsed.query)
+                return
             if len(parts) == 2 and parts[0] == "view":
                 self._serve_session(parts[1])
                 return
@@ -343,7 +366,19 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 return
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
+        def do_POST(self) -> None:  # noqa: N802
+            if not self._allow_review_host():
+                return
+            parsed = urlparse(self.path)
+            parts = [p for p in parsed.path.split("/") if p]
+            if server.review is not None and parts[:1] == ["review"]:
+                server.review.post(self, parts, parsed.query)
+                return
+            self._send(404, "text/plain; charset=utf-8", b"not found")
+
         def do_DELETE(self) -> None:  # noqa: N802
+            if not self._allow_review_host():
+                return
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
             # DELETE /view/<session>/tab/<tab_id>
@@ -455,13 +490,15 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             body: bytes,
             *,
             csp: Optional[str] = None,
+            headers: dict[str, str] | None = None,
         ) -> None:
-            self._send_headers(status, content_type, len(body), csp=csp)
+            self._send_headers(status, content_type, len(body), csp=csp, headers=headers)
             if body:
                 self.wfile.write(body)
 
         def _send_headers(
             self, status: int, content_type: str, size: int, *, csp: str | None = None,
+            headers: dict[str, str] | None = None,
         ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
@@ -475,6 +512,9 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             # browser doesn't keep a copy after the user closes
             # the tab.
             self.send_header("Cache-Control", "no-store")
+            if headers:
+                for name, value in headers.items():
+                    self.send_header(name, value)
             self.end_headers()
 
     return _Handler
