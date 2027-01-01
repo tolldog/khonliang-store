@@ -11,6 +11,10 @@ _STYLE = """
 :root{font:16px/1.55 system-ui,sans-serif;color:#1b283b;background:#f0f3f8;color-scheme:light}
 *{box-sizing:border-box}body{margin:0}header{background:#17253b;color:#dce8fa;padding:1rem max(4vw,1rem);display:flex;gap:2rem;align-items:center;flex-wrap:wrap}header strong{color:white}nav{display:flex;gap:1rem}header a{color:#cde4ff}header small{margin-left:auto}main{max-width:1400px;margin:auto;padding:2rem max(4vw,1rem)}a{color:#22599b}h1,h2,p{margin-top:0}h1{line-height:1.18;margin-bottom:.6rem;font-size:2rem}h2{font-size:1.2rem}small,.muted{color:#52627b}header small{color:inherit}.panel{background:white;border:1px solid #d4ddea;border-radius:12px;padding:1.2rem;min-width:0}.filters,.actions,.badges,.pager{display:flex;flex-wrap:wrap;gap:.8rem;align-items:end;margin:1rem 0}.filters label{min-width:8rem}label{display:block;font-weight:600}input,textarea,select,button{font:inherit;color:inherit;padding:.45rem .65rem;border:1px solid #a6b7ce;border-radius:6px;background:white;max-width:100%}textarea{display:block;width:100%;margin:.3rem 0 .9rem;min-height:4rem}button{cursor:pointer;font-weight:650}button.primary{color:white;background:#22599b;border-color:#22599b}button.reject{color:#8a2536}button:hover{filter:brightness(.93)}.chip{background:#e6edf9;color:#24395a;padding:.15rem .65rem;border-radius:1rem;display:inline-block}.pending{background:#ffefca;color:#734909}.grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:1.2rem;align-items:start}table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:.73rem .5rem;border-bottom:1px solid #e1e7f0;vertical-align:top}th{font-size:.8rem;text-transform:uppercase;letter-spacing:.05em;color:#52627b}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f4f6fa;border-radius:6px;padding:.8rem}mark{background:#ffde87;padding:0 .12em}img.source{width:100%;height:auto;border:1px solid #dbe2ed;border-radius:6px}kbd{background:#e8edf5;color:#263952;border-radius:4px;padding:0 .25em}.alert{border-left:4px solid #b85c25;padding:.5rem .75rem;background:#fff2df}.scroll{overflow:auto}.source-ref{overflow-wrap:anywhere}.back{margin-bottom:1rem}@media(max-width:820px){.grid{grid-template-columns:1fr}}
 """
+_STYLE += """
+.source-preview{margin:0 0 1rem}.source-preview img{display:block}
+.source-preview figcaption{padding:.3rem 0;color:#52627b}
+"""
 _KEYS = """
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
@@ -100,9 +104,12 @@ def _sources(item, get_artifact):
     context = item.get("ocr")
     for ref in item["sources"]:
         if ref.startswith("blob_"):
-            src = url(f"/blob/{quote(ref, safe='')}/thumb", page=context["page"] if context else 1, max_px=1024)
-            parts.append(f'<p class="source-ref"><img class="source" src="{escape(src)}" alt="Source image or PDF page">'
-                         f'{link("/blob/" + quote(ref, safe=""), "Open original blob")}</p>')
+            number = context["page"] if context else 1
+            blob = f"/blob/{quote(ref, safe='')}"
+            src = url(f"{blob}/thumb", page=number, max_px=1024)
+            parts.append(f'<figure class="source-preview"><img class="source" src="{escape(src)}" '
+                         f'alt="Source page {number}" loading="eager" decoding="sync">'
+                         f'<figcaption>Page {number} · {link(blob, "Open original blob")}</figcaption></figure>')
             continue
         try:
             external = urlsplit(ref)
@@ -134,12 +141,13 @@ def detail(item, filters, next_item, csrf, verdict_id, get_artifact, verdicts):
     if item["status"] in {"pending", "deferred"}:
         if "edit" in item["actions"]:
             for field, props in item["field_schema"]["properties"].items():
-                string = isinstance(props, dict) and props.get("type") == "string"
-                value = item["fields"].get(field, "")
-                if field in item["fields"] and (not string or not isinstance(value, str)):
-                    value = dump(value)
-                mode = "text" if string else "json"
+                present = field in item["fields"]
+                value = item["fields"].get(field)
+                string = (isinstance(props, dict) and props.get("type") == "string"
+                          and (not present or isinstance(value, str)))
+                mode = ("text" if present else "optional-text") if string else "json"
                 label = field if string else f"{field} (JSON)"
+                value = (value if string else dump(value)) if present else ""
                 inputs.append(f'<label>{escape(label)}<textarea name="{mode}:{escape(field)}">'
                               f'\n{escape(value)}</textarea></label>')
         for action in item["actions"]:
@@ -182,7 +190,7 @@ def _delivery(verdict, csrf):
         timing = f" <small>Next attempt: {_when(verdict['next_attempt'])}</small>" if attempts else ""
         return f'<span class="chip pending">Pending · {attempts} attempts</span>{timing} {message}'
     badge = f'<span class="chip pending">{state.title()}</span> {message}'
-    if state == "failed":
+    if verdict["retryable"]:
         href = f"/review/verdict/{quote(verdict['verdict_id'], safe='')}/retry"
         badge += f'<form method="post" action="{escape(href)}"><input type="hidden" name="csrf" value="{csrf}"><button>Retry delivery</button></form>'
     return badge

@@ -435,8 +435,10 @@ Replaying an identical publication is a no-op, even after a decision. Changed
 publications increment the version. To reopen an unchanged proposal, publish
 `status: "pending"` with `expected_version` equal to the current Store version.
 A stale `expected_version` returns an error and `current` state without changing
-the batch. `store.review_list(owner_agent?, kind?, band?, status?, offset?)`
-returns items, versions, band `counts`, and `next_offset`. Its default status
+the batch. `store.review_list(owner_agent?, kind?, band?, status?, offset?, include_text?)`
+returns items, versions, band `counts`, and `next_offset`. Responses are capped at
+the Store response limit; use `next_offset` even when the page has fewer than 50
+items. OCR page text is omitted unless `include_text: true`. The default status
 filter is unset; `open` selects pending and needs-re-review items.
 
 ### Verdict delivery
@@ -482,7 +484,7 @@ The owner may record `defer` without changing the proposal. Return one of:
 | `{"applied": true}` | Delivered. Also return this for an already applied `verdict_id`. |
 | `{"applied": false, "error": {"code": "unavailable", "message": "…"}}` | Pending and visible. Transport failures and timeouts behave the same way. Retries after 5, 10, 20, 40, 80, 160, then 300 seconds between attempts; pending deliveries survive restart. |
 | `{"applied": false, "error": {"code": "stale", "message": "…"}}` | Mark the verdict stale; do not retry. If the Store item has not already moved on, increment its version and return it to the open queue as `needs_review`. Publish the current proposal to reopen it. |
-| `{"applied": false, "error": {"code": "permanent", "message": "…"}}` | Mark the verdict failed and show the owner's message. The reviewer can retry that same verdict from the item or history page; no automatic retry. Invalid owner responses are also marked failed. |
+| `{"applied": false, "error": {"code": "permanent", "message": "…"}}` | Mark the verdict failed and show the owner's message. The reviewer can retry that same verdict only if no newer verdict for the item has been delivered; no automatic retry. Invalid owner responses are also marked failed. |
 
 Pending deliveries for an item are attempted in order. Routes:
 

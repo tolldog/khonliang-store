@@ -6,6 +6,7 @@ import json
 import time
 from collections import Counter, defaultdict
 
+from store.docs.retrieve import budget_error, wire_size
 from store.docs.storage import _write
 from store.review import ocr
 from store.review.items import ACTIONS, BANDS, OCR_OWNER, OCR_PREFIX, OPEN, Invalid, Stale, band, check_edit, dump, identifier, validate
@@ -14,7 +15,10 @@ _ITEM = """SELECT i.*, EXISTS(SELECT 1 FROM review_verdicts v JOIN review_delive
                         WHERE v.item_id = i.item_id AND d.delivered_at IS NULL
                         AND d.last_error IS NOT 'stale' AND d.last_error IS NOT 'permanent') AS delivery_pending
            FROM review_items i"""
-_VERDICT = """SELECT v.*, i.owner_agent, d.attempted, d.next_attempt, d.delivered_at, d.last_error, d.error_message
+_NEWER_DELIVERED = """SELECT 1 FROM review_verdicts later JOIN review_delivery sent USING(seq)
+                      WHERE later.item_id = v.item_id AND later.seq > v.seq AND sent.delivered_at IS NOT NULL"""
+_VERDICT = f"""SELECT v.*, i.owner_agent, d.attempted, d.next_attempt, d.delivered_at, d.last_error, d.error_message,
+                     d.last_error = 'permanent' AND NOT EXISTS ({_NEWER_DELIVERED}) AS retryable
               FROM review_verdicts v JOIN review_items i USING(item_id) JOIN review_delivery d USING(seq)"""
 PAGE_SIZE = 50
 
@@ -86,7 +90,8 @@ class Ledger:
             return next(ocr.pages(conn, item_id=item_id, with_text=True), None)
         return None
 
-    def queue(self, *, owner_agent="", kind="", band_name="", status="", offset=0, include_fields=False, after=""):
+    def queue(self, *, owner_agent="", kind="", band_name="", status="", offset=0, include_text=False, after="",
+              byte_limit=None):
         if band_name and band_name not in BANDS:
             raise Invalid("Unknown confidence band")
         if type(offset) is not int or offset < 0:
@@ -114,12 +119,27 @@ class Ledger:
             matched.sort(key=lambda item: (item["confidence"], item["created_at"], item["item_id"]))
             if after:
                 offset = next((i + 1 for i, item in enumerate(matched) if item["item_id"] == after), 0)
-            selected = matched[offset:offset + PAGE_SIZE]
-            if include_fields:
-                selected = [self._get(conn, item["item_id"]) if item["owner_agent"] == OCR_OWNER and not item["fields"]
-                            else item for item in selected]
-            return {"items": selected, "counts": counts,
-                    "next_offset": offset + PAGE_SIZE if offset + PAGE_SIZE < len(matched) else None}
+            selected = []
+            result = {"items": selected, "counts": counts, "next_offset": None}
+            size = wire_size(result) if byte_limit is not None else 0
+            end = offset
+            for item in matched[offset:offset + PAGE_SIZE]:
+                if item["owner_agent"] == OCR_OWNER:
+                    if include_text and not item["fields"]:
+                        item = self._get(conn, item["item_id"])
+                    elif not include_text and item["fields"]:
+                        item["fields"].pop("text", None)
+                if byte_limit is not None:
+                    size += wire_size(item) + (2 if selected else 0)
+                    cursor_size = len(str(end + 1)) - 4 if end + 1 < len(matched) else 0
+                    if size + cursor_size > byte_limit:
+                        if not selected:
+                            raise budget_error()
+                        break
+                selected.append(item)
+                end += 1
+            result["next_offset"] = end if end < len(matched) else None
+            return result
 
     def decide(self, item_id, *, verdict_id, expected_status, expected_version, action, edited_fields, note, reviewer):
         identifier(verdict_id, "verdict_id")
@@ -176,7 +196,7 @@ class Ledger:
             ).fetchall()
         return {"verdicts": [{**_verdict(r), "attempted": r["attempted"], "delivered_at": r["delivered_at"],
                               "next_attempt": r["next_attempt"], "last_error": r["last_error"],
-                              "error_message": r["error_message"], "delivery_status": (
+                              "error_message": r["error_message"], "retryable": bool(r["retryable"]), "delivery_status": (
                                   "delivered" if r["delivered_at"] is not None else
                                   {"stale": "stale", "permanent": "failed"}.get(r["last_error"], "pending")
                               )} for r in rows[:PAGE_SIZE]],
@@ -234,10 +254,12 @@ class Ledger:
         identifier(verdict_id, "verdict_id")
         with self.connection() as conn, _write(conn):
             result = conn.execute(
-                """UPDATE review_delivery SET next_attempt = ?, last_error = NULL, error_message = NULL
-                   WHERE last_error = 'permanent' AND seq = (SELECT seq FROM review_verdicts WHERE verdict_id = ?)
-                   RETURNING seq""", (self.clock(), verdict_id),
+                f"""UPDATE review_delivery SET next_attempt = ?, last_error = NULL, error_message = NULL
+                    WHERE last_error = 'permanent' AND seq = (
+                        SELECT v.seq FROM review_verdicts v
+                        WHERE v.verdict_id = ? AND NOT EXISTS ({_NEWER_DELIVERED})
+                    ) RETURNING seq""", (self.clock(), verdict_id),
             ).fetchone()
             if result is None:
-                raise Invalid("This verdict is not failed and cannot be retried manually")
+                raise Invalid("Only failed verdicts without a newer delivered decision can be retried")
             return conn.execute("SELECT item_id FROM review_verdicts WHERE seq = ?", (result[0],)).fetchone()[0]

@@ -507,14 +507,12 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self.send_header("X-Content-Type-Options", "nosniff")
             # session_id is the only guard on the URL — Referer
             # would leak it on every external link click.
-            self.send_header("Referrer-Policy", "no-referrer")
+            default_headers = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
             # Sessions are documented as ephemeral; ensure the
             # browser doesn't keep a copy after the user closes
             # the tab.
-            self.send_header("Cache-Control", "no-store")
-            if headers:
-                for name, value in headers.items():
-                    self.send_header(name, value)
+            for name, value in (default_headers | (headers or {})).items():
+                self.send_header(name, value)
             self.end_headers()
 
     return _Handler

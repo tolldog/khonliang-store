@@ -62,7 +62,7 @@ from store.artifacts import (
 from store.composite import CompositeArtifactBackend
 from store.distill.client import DistillConfig
 from store.docs import DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
-from store.docs.blobs import BlobConfig, BlobStore
+from store.docs.blobs import RESPONSE_LIMIT, BlobConfig, BlobStore
 from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
 from store.docs.search import index_version, search, search_blobs
 from store.lifecycle import LifecyclePolicy, parse_policy
@@ -525,7 +525,8 @@ class StoreAgent(BaseAgent):
                   {"items": {"type": "array", "required": True}}),
             Skill("review_list", "List review items with confidence-band counts, least confident first.",
                   {"owner_agent": {"type": "string"}, "kind": {"type": "string"}, "band": {"type": "string"},
-                   "status": {"type": "string"}, "offset": {"type": "integer", "default": 0}}),
+                   "status": {"type": "string"}, "offset": {"type": "integer", "default": 0},
+                   "include_text": {"type": "boolean", "default": False, "description": "Include OCR page text."}}),
             Skill("review_open", "Open the loopback-only reviewer queue for the configured reviewer.", {}),
             Skill(
                 "artifact_list",
@@ -914,7 +915,8 @@ class StoreAgent(BaseAgent):
             ledger = Ledger(lambda: self._blob_connection(local))
             filters = {key: _optional_string(args, key) or "" for key in ("owner_agent", "kind", "status")}
             return ledger.queue(**filters, band_name=_optional_string(args, "band") or "",
-                                offset=_int_arg(args, "offset", 0), include_fields=True)
+                                offset=_int_arg(args, "offset", 0),
+                                include_text=args.get("include_text", False), byte_limit=RESPONSE_LIMIT)
 
         return await local._run_authority(read)
 

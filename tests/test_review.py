@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from html import unescape
 
 import httpx
 import pytest
 
+from store.docs.retrieve import wire_size
 from store.local_store import LocalArtifactStore
 from store.review.delivery import Delivery
 from store.review.items import Invalid, Stale
@@ -64,17 +66,24 @@ async def test_publish_open_and_builtin_ocr_edit(blob_agent):
     assert [item["owner_agent"] for item in data["items"]] == ["store-ocr", "fake-owner"]
     assert data["counts"] == {"low": 2, "medium": 0, "high": 0}
     item = data["items"][0]
-    assert item["fields"] == {"text": text}
+    assert item["fields"] == {}
+    with_text = await harness.call("review_list", {"owner_agent": "store-ocr", "include_text": True})
+    assert with_text["items"][0]["fields"] == {"text": text}
     base = (await harness.call("review_open", {}))["url"]
     async with httpx.AsyncClient() as browser:
         href = f"{base}/item/{item['item_id']}"
         shown = await browser.get(href)
         assert shown.status_code == 200 and "<mark " in shown.text and ">Stane</mark>" in shown.text
-        assert 'page=2' in shown.text
-        thumb = await browser.get(f"{base.removesuffix('/review')}/blob/{registered['blob_id']}/thumb?page=2")
+        preview = re.search(r'<img class="source" src="([^"]+)"', shown.text)
+        assert preview is not None
+        source = unescape(preview[1])
+        assert source == f"/blob/{registered['blob_id']}/thumb?page=2&max_px=1024"
+        thumb = await browser.get(base.removesuffix("/review") + source)
         assert thumb.status_code == 200 and thumb.headers["content-type"] == "image/jpeg"
+        assert thumb.content.startswith(b"\xff\xd8\xff")
         body = {**hidden(shown.text), "action": "edit", "text:text": "A. Stone signed."}
         assert (await browser.post(href, data=body)).status_code == 303
+    assert (await harness.call("review_list", {"owner_agent": "store-ocr", "status": "edited"}))["items"][0]["fields"] == {}
     cached = await harness.call("doc_extraction_get", recipe)
     assert cached["version_id"] == original["version_id"]
     assert cached["pages"][0] == {**original_page, "model": "demo", "review_correction": {
@@ -97,7 +106,11 @@ def hidden(html):
 
 def test_browser_session_csrf_stale_replay_and_no_external_assets(ledger):
     store, _ = ledger
-    store.publish([proposal(), proposal("high", .95)])
+    high = proposal("high", .95)
+    high["fields"]["suffix"] = None
+    high["field_schema"]["properties"].update(middle={"type": "string", "minLength": 1},
+                                                suffix={"type": ["string", "null"]})
+    store.publish([proposal(), high])
     site = ReviewSite(store, "Alex", wake=lambda: None, get_artifact=lambda _: None)
     server = ViewerServer(host="127.0.0.1", port=0, registry=SessionRegistry(), review=site)
     server.start()
@@ -110,20 +123,32 @@ def test_browser_session_csrf_stale_replay_and_no_external_assets(ledger):
             other_page = other.get(route)
             csrf = hidden(page.text)
             assert "cdn" not in page.text and "default-src 'none'" in page.headers["content-security-policy"]
+            assert page.headers.get_list("Referrer-Policy") == ["same-origin"]
+            assert "Set-Cookie" not in page.headers  # The queue and detail tab share their session.
             data = {**csrf, "action": "defer", "reviewer": "Spoofed"}
             assert browser.post(route, data={**data, "csrf": "wrong"}).status_code == 403
             assert other.post(route, data=data).status_code == 403
             assert browser.post(route, data=data, headers={"Origin": "http://cross-origin.example"}).status_code == 403
             assert browser.get("/review", headers={"Host": "rebind.example"}).status_code == 403
-            assert browser.post(route, data=data).status_code == 303
-            assert browser.post(route, data=data).status_code == 303
-            stale = other.post(route, data={**hidden(other_page.text), "action": "reject"})
+            assert browser.post(route, data=data, headers={"Origin": "null"}).status_code == 403
+            same_origin = {"Origin": server.base_url}
+            # In a browser, both cookies can be set by concurrent first loads.
+            browser.cookies.update(other.cookies)
+            assert browser.post(route, data=data, headers=same_origin).status_code == 303
+            assert browser.post(route, data=data, headers=same_origin).status_code == 303
+            stale = browser.post(route, data={**hidden(other_page.text), "action": "reject"}, headers=same_origin)
             assert stale.status_code == 409 and "deferred (version 2)" in stale.text
             deferred = browser.get(route)
             assert browser.post(route, data={**hidden(deferred.text), "action": "reject"}).status_code == 303
             assert [v["action"] for v in store.history(item_id="fake-1", reviewer="Alex")["verdicts"]] == ["reject", "defer"]
             assert store.get("fake-1")["status"] == "rejected"
             assert "No verdicts yet" in other.get("/review/history?reviewer=Spoofed").text
+            editable = browser.get("/review/item/high")
+            assert 'name="optional-text:middle"' in editable.text and 'name="json:suffix"' in editable.text
+            edit = {**hidden(editable.text), "action": "edit", "text:name": "Ada Stone",
+                    "optional-text:middle": "", "json:suffix": "null"}
+            assert browser.post("/review/item/high", data=edit, headers=same_origin).status_code == 303
+            assert store.history(item_id="high")["verdicts"][0]["edited_fields"] == {"name": "Ada Stone", "suffix": None}
     finally:
         server.shutdown()
 
@@ -185,6 +210,48 @@ async def test_delivery_backoff_stale_and_permanent_manual_retry(ledger):
     assert await delivery.once() == 0
     assert sent[-1]["args"]["verdict"] == sent[-2]["args"]["verdict"]
     assert store.history(item_id="fake-1")["verdicts"][0]["delivery_status"] == "delivered"
+
+
+def test_latest_delivered_verdict_disables_manual_retry_of_older_failure(ledger):
+    store, _ = ledger
+    store.publish([proposal()])
+    decide(store, action="defer")
+    (seq, attempted, _), _ = store.due()
+    store.record_delivery(seq, attempted, "permanent")
+    decide(store, verdict_id="later", action="confirm")
+    (seq, attempted, _), _ = store.due()
+    store.record_delivery(seq, attempted, None)
+    with pytest.raises(Invalid, match="newer delivered"):
+        store.retry("verdict-1")
+    assert store.due() == (None, None)
+
+
+def test_queue_byte_trim_preserves_order_and_cursor(ledger):
+    store, _ = ledger
+    proposals = [proposal("least", .13), proposal("middle", .28), proposal("most", .8)]
+    for item in proposals:
+        item["summary"] = "é" * 600
+    store.publish(proposals)
+    full = store.queue()
+    budget = max(wire_size({**full, "items": [item]}) for item in full["items"])
+    first = store.queue(byte_limit=budget)
+    assert first["counts"] == full["counts"] and first["next_offset"] == 1
+    assert wire_size(first) <= budget
+    second = store.queue(offset=first["next_offset"], byte_limit=budget)
+    assert [i["item_id"] for i in first["items"] + second["items"]] == ["least", "middle"]
+    last = store.queue(offset=second["next_offset"], byte_limit=budget)
+    assert [i["item_id"] for i in last["items"]] == ["most"] and last["next_offset"] is None
+
+
+def test_field_schema_distinguishes_property_names_from_keywords(ledger):
+    store, _ = ledger
+    item = proposal()
+    item["field_schema"]["properties"]["pattern"] = {"type": "string", "enum": ["stripe", "plain"]}
+    store.publish([item])
+    assert decide(store, action="edit", edited_fields={"pattern": "stripe"})["edited_fields"] == {"pattern": "stripe"}
+    item["field_schema"]["properties"]["pattern"]["pattern"] = "^s"
+    with pytest.raises(Invalid, match="regex"):
+        store.publish([item])
 
 
 def test_schema_edits_stale_publish_and_calibration(ledger):

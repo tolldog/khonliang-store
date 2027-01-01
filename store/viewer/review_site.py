@@ -41,20 +41,31 @@ class ReviewSite:
         self.get_artifact = get_artifact
         self._key = secrets.token_bytes(32)
 
-    def _csrf(self, handler):
-        # A random HttpOnly cookie identifies a browser session. The hidden form
-        # token is scoped to that exact cookie and this viewer process.
+    def _tokens(self, handler):
         jar = SimpleCookie()
         try:
             jar.load(handler.headers.get("Cookie", ""))
         except CookieError:
-            pass
-        cookie = jar[_COOKIE].value if _COOKIE in jar else ""
-        if len(cookie) == 64 and all(c in "0123456789abcdef" for c in cookie):
-            return hmac.digest(self._key, cookie.encode(), "sha256").hex(), {}
+            return
+        for name, morsel in jar.items():
+            if not name.startswith(_COOKIE + "_"):
+                continue
+            cookie = morsel.value
+            if len(cookie) == 64 and all(c in "0123456789abcdef" for c in cookie):
+                yield self._token(cookie)
+
+    def _token(self, cookie):
+        return hmac.digest(self._key, cookie.encode(), "sha256").hex()
+
+    def _csrf(self, handler):
+        # Reuse a session across tabs. Distinct cookie names preserve both
+        # sessions if two initial GETs race before the browser has any cookie.
+        token = next(self._tokens(handler), None)
+        if token is not None:
+            return token, {}
         cookie = secrets.token_hex(32)
-        return hmac.digest(self._key, cookie.encode(), "sha256").hex(), {
-            "Set-Cookie": f"{_COOKIE}={cookie}; Path=/review; HttpOnly; SameSite=Strict",
+        return self._token(cookie), {
+            "Set-Cookie": f"{_COOKIE}_{secrets.token_hex(8)}={cookie}; Path=/review; HttpOnly; SameSite=Strict",
         }
 
     def _page(self, handler, status, title, content, *, headers=None, keys=False):
@@ -62,7 +73,8 @@ class ReviewSite:
         body = tpl.page(title, content, self.reviewer, nonce, keys=keys)
         csp = ("default-src 'none'; img-src 'self' data:; form-action 'self'; "
                f"script-src 'nonce-{nonce}'; style-src 'nonce-{nonce}'; base-uri 'none'; frame-ancestors 'none'")
-        handler._send(status, "text/html; charset=utf-8", body.encode(), csp=csp, headers=headers)
+        handler._send(status, "text/html; charset=utf-8", body.encode(), csp=csp,
+                      headers={"Referrer-Policy": "same-origin", **(headers or {})})
 
     def _notice(self, handler, status, text, *, item_id=None):
         link = tpl.link(tpl.item_url(item_id), "Open current item") if item_id else tpl.link("/review", "Back to queue")
@@ -115,8 +127,8 @@ class ReviewSite:
         if origin is not None and origin != f"http://{handler.headers['Host']}":
             self._notice(handler, 403, "Cross-origin review requests are forbidden.")
             return
-        csrf, cookie_headers = self._csrf(handler)
-        if cookie_headers:
+        tokens = tuple(self._tokens(handler))
+        if not tokens:
             self._notice(handler, 403, "Review session missing; reopen the page before submitting.")
             return
         try:
@@ -130,7 +142,8 @@ class ReviewSite:
             def value(name):
                 return form.get(name, [""])[0]
 
-            if not hmac.compare_digest(csrf.encode(), value("csrf").encode()):
+            submitted = value("csrf").encode()
+            if not any(hmac.compare_digest(token.encode(), submitted) for token in tokens):
                 self._notice(handler, 403, "Invalid review session token; reload the page and try again.")
                 return
             if retry:
@@ -146,6 +159,8 @@ class ReviewSite:
                     for key in form:
                         if key.startswith("text:"):
                             edited[key[5:]] = value(key).replace("\r\n", "\n")
+                        elif key.startswith("optional-text:") and value(key):
+                            edited[key[14:]] = value(key).replace("\r\n", "\n")
                         elif key.startswith("json:") and value(key).strip():
                             try:
                                 edited[key[5:]] = json.loads(value(key))

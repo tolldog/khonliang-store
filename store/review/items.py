@@ -44,21 +44,27 @@ def dump(value):
 
 
 def _check_schema(schema):
-    # No reference resolution (in particular, no fetching URLs). Keep owner-provided
-    # form schemas to properties of the editable object, with local JSON types.
-    nodes = [schema]
-    while nodes:
-        node = nodes.pop()
-        if isinstance(node, dict):
-            if any(k in node for k in ("$ref", "$dynamicRef", "$schema", "pattern", "patternProperties")):
-                raise Invalid("References, custom dialects and regex are not supported in field_schema")
-            nodes.extend(node.values())
-        elif isinstance(node, list):
-            nodes.extend(node)
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as exc:
         raise Invalid("Invalid field_schema") from exc
+    # Only traverse schema-bearing keywords. Property names and literal
+    # instance data (e.g. defaults and enum values) are not schema keywords.
+    nodes = [schema]
+    while nodes:
+        node = nodes.pop()
+        if not isinstance(node, dict):
+            continue
+        if node.keys() & {"$ref", "$dynamicRef", "$schema", "pattern", "patternProperties"}:
+            raise Invalid("References, custom dialects and regex are not supported in field_schema")
+        for key in ("$defs", "definitions", "properties", "dependentSchemas"):
+            nodes.extend(node.get(key, {}).values())
+        for key in ("allOf", "anyOf", "oneOf", "prefixItems"):
+            nodes.extend(node.get(key, ()))
+        for key in ("items", "contains", "additionalProperties", "unevaluatedProperties",
+                    "unevaluatedItems", "propertyNames", "not", "if", "then", "else", "contentSchema"):
+            if key in node:
+                nodes.append(node[key])
 
 
 def check_edit(item, patch):
