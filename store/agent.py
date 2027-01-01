@@ -39,18 +39,25 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
+import math
 import os
 import re
 import sys
+import time
 from typing import Any, Optional, Tuple
 
 import yaml
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
 
-from store.artifacts import ArtifactBackend, BusBackedArtifactStore, parse_timestamp
+from store.artifacts import (
+    ArtifactBackend, BusBackedArtifactStore, artifact_error,
+    operator_import_signature, parse_timestamp, skill_artifact_result,
+)
 from store.composite import CompositeArtifactBackend
+from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 
@@ -74,7 +81,9 @@ _FETCH_CONCURRENCY = 8
 _VIEWER_FETCH_CAP_CHARS = 2_000_000
 
 
-def _build_backend(*, config_path: str, bus_url: str) -> ArtifactBackend:
+def _build_backend(
+    *, config_path: str, bus_url: str, config: dict[str, Any] | None = None,
+) -> ArtifactBackend:
     """Construct the artifact backend from YAML config.
 
     Reads ``[artifacts] backend`` (one of ``bus``, ``local``,
@@ -89,7 +98,11 @@ def _build_backend(*, config_path: str, bus_url: str) -> ArtifactBackend:
     and so the agent process surfaces a clear log line about
     which backend is in use at startup.
     """
-    cfg = _read_artifacts_config(config_path)
+    if config is None:
+        config = _read_store_config(config_path)
+    cfg = config.get("artifacts")
+    if not isinstance(cfg, dict):
+        cfg = {}
     backend_value = _str_or_none(cfg, "backend", config_path)
     backend_kind = (backend_value or "bus").strip().lower()
     if backend_kind == "local":
@@ -138,15 +151,8 @@ def _str_or_none(cfg: dict[str, Any], key: str, config_path: str) -> Optional[st
     return None
 
 
-def _read_artifacts_config(config_path: str) -> dict[str, Any]:
-    """Return the ``artifacts`` mapping from the YAML config, or {}.
-
-    Missing file or missing ``artifacts`` section both yield an
-    empty dict so the default backend kicks in. Config errors are
-    logged at WARNING and treated as "use defaults" — the agent
-    starting up successfully is more valuable than a hard crash on
-    a typo.
-    """
+def _read_store_config(config_path: str) -> dict[str, Any]:
+    """Read the config mapping; missing or unreadable files use safe defaults."""
     if not config_path:
         return {}
     try:
@@ -160,10 +166,17 @@ def _read_artifacts_config(config_path: str) -> dict[str, Any]:
             config_path, exc,
         )
         return {}
-    if not isinstance(data, dict):
-        return {}
-    artifacts = data.get("artifacts")
-    return artifacts if isinstance(artifacts, dict) else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _parse_lifecycle_config(section: Any) -> tuple[LifecyclePolicy, float]:
+    if not isinstance(section, dict):
+        return parse_policy(section), 0
+    section = section.copy()
+    schedule = section.pop("schedule_seconds", 0)
+    if type(schedule) not in (int, float) or not 0 <= schedule < math.inf:
+        raise ValueError("lifecycle.schedule_seconds must be a finite nonnegative number")
+    return parse_policy(section), float(schedule)
 
 
 def _resolve_db_path(db_path: Optional[str], config_path: str) -> str:
@@ -198,7 +211,7 @@ class StoreAgent(BaseAgent):
     WELCOME = Welcome(
         role="artifact backend + viewer authority",
         mission=(
-            "Owns durable artifact storage — metadata, content, "
+            "Owns artifact storage — metadata, content, "
             "hash-immutable records — and a browser-rendered viewer for "
             "ad-hoc inspection. Migrating from the bus's legacy artifact "
             "REST surface to local SQLite via a composite read fallback. "
@@ -240,9 +253,18 @@ class StoreAgent(BaseAgent):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
+        config = _read_store_config(self.config_path)
+        try:
+            self._lifecycle_policy, self._maintenance_interval = _parse_lifecycle_config(config.get("lifecycle"))
+        except ValueError as exc:
+            logger.warning("invalid Store lifecycle config in %s: %s", self.config_path, exc)
+            self._lifecycle_policy, self._maintenance_interval = None, 0
+        self._maintenance_stop = asyncio.Event()
+        self._maintenance_task: asyncio.Task[None] | None = None
         self._backend: ArtifactBackend = _build_backend(
             config_path=self.config_path,
             bus_url=self.bus_url,
+            config=config,
         )
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
@@ -259,6 +281,46 @@ class StoreAgent(BaseAgent):
         self._backend = backend
         return previous
 
+    async def start(self) -> None:
+        if self._maintenance_interval and self._local_authority() is not None:
+            self._maintenance_stop.clear()
+            self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
+        try:
+            await super().start()
+        finally:
+            await self._stop_maintenance()
+
+    async def _scheduled_maintenance(self) -> None:
+        policy = self._lifecycle_policy
+        if policy is None:
+            return
+        action = "sweep" if policy.enforce else "report"
+        while not self._maintenance_stop.is_set():
+            try:
+                await asyncio.wait_for(self._maintenance_stop.wait(), self._maintenance_interval)
+                return
+            except TimeoutError:
+                pass
+            if self._maintenance_stop.is_set():
+                return
+            report = await self.handle_store_maintenance({"action": action, "dry_run": not policy.enforce})
+            if "error" in report:
+                logger.warning("scheduled Store maintenance failed: %s", report["error"]["message"])
+            else:
+                logger.info(
+                    "scheduled Store maintenance %s: %d candidates, %d actions applied",
+                    action, len(report["candidates"]), report["deleted"],
+                )
+
+    async def _stop_maintenance(self) -> None:
+        # Stop waiting immediately but let an in-flight SQLite transaction finish
+        # before shutdown closes the backend connection.
+        self._maintenance_stop.set()
+        task = self._maintenance_task
+        if task is not None:
+            await task
+            self._maintenance_task = None
+
     async def shutdown(self) -> None:
         """Tear down: close the artifact backend before disconnecting.
 
@@ -271,6 +333,7 @@ class StoreAgent(BaseAgent):
         backends), so we can call it directly without dynamic
         lookup or shape guessing.
         """
+        await self._stop_maintenance()
         try:
             await self._backend.close()
         except Exception as exc:  # noqa: BLE001
@@ -424,6 +487,7 @@ class StoreAgent(BaseAgent):
                         "type": "array", "default": [],
                     },
                     "id": {
+                        # Legacy explicit IDs remain supported until cutover.
                         "type": "string", "default": "",
                         "description": (
                             "Optional caller-supplied id; "
@@ -431,8 +495,84 @@ class StoreAgent(BaseAgent):
                         ),
                     },
                     "ttl": {"type": "string", "default": ""},
+                    "idempotency_key": {"type": "string", "description": "Producer-scoped retry key, up to 128 chars."},
+                    "hold": {"type": "object", "description": "Optional {holder, reason, lease_seconds?}, registered atomically with the artifact."},
                 },
                 since="0.5.0",
+            ),
+            Skill(
+                "artifact_import",
+                "Operator-only immutable, byte-complete artifact import. Dry runs audit decisions but write no artifacts.",
+                {
+                    "rows": {"type": "array", "required": True},
+                    "dry_run": {"type": "boolean", "default": False},
+                    "operator_timestamp": {"type": "integer", "required": True},
+                    "operator_nonce": {"type": "string", "required": True},
+                    "operator_signature": {"type": "string", "required": True},
+                },
+            ),
+            Skill(
+                "artifact_reserve",
+                "Reserve a Store-issued ID. ttl is a reservation duration in seconds (default: 3600).",
+                {
+                    "kind": {"type": "string", "required": True},
+                    "producer": {"type": "string", "required": True},
+                    "session_id": {"type": "string", "required": True},
+                    "ttl": {"type": "integer"},
+                    "idempotency_key": {"type": "string", "description": "Producer-scoped retry key, up to 128 chars."},
+                },
+            ),
+            Skill(
+                "artifact_commit",
+                "Publish content to a live reservation and return its ID, hash and byte size.",
+                {
+                    "id": {"type": "string", "required": True},
+                    "content": {"type": "string", "required": True},
+                    "title": {"type": "string"},
+                    "metadata": {"type": "object"},
+                    "hold": {"type": "object", "description": "Optional {holder, reason, lease_seconds?}, registered atomically with publication."},
+                },
+            ),
+            Skill(
+                "artifact_hold",
+                "Register or renew a hold. Without a lease_seconds duration the hold is permanent.",
+                {
+                    "id": {"type": "string", "required": True},
+                    "holder": {"type": "string", "required": True},
+                    "reason": {"type": "string", "required": True},
+                    "lease_seconds": {"type": "number", "description": "Positive duration in seconds."},
+                },
+            ),
+            Skill(
+                "artifact_release",
+                "Release a holder's protection; releasing an absent hold is safe.",
+                {
+                    "id": {"type": "string", "required": True},
+                    "holder": {"type": "string", "required": True},
+                },
+            ),
+            Skill(
+                "artifact_holds",
+                "List all current holders and reasons for an artifact.",
+                {"id": {"type": "string", "required": True}},
+            ),
+            Skill(
+                "artifact_distill",
+                "Persist or reuse a deterministic bounded digest of a Store artifact.",
+                {"id": {"type": "string", "required": True}, **_distill_parameters(4000)},
+            ),
+            Skill(
+                "artifact_distill_many",
+                "Persist a bounded handoff digest of several Store artifacts in the supplied order.",
+                {"ids": {"type": "array", "required": True}, **_distill_parameters(8000)},
+            ),
+            Skill(
+                "store_maintenance",
+                "Report Store lifecycle candidates and reasons, or sweep them when enforcement is enabled. Defaults to dry run.",
+                {
+                    "action": {"type": "string", "enum": ["report", "sweep"], "default": "report"},
+                    "dry_run": {"type": "boolean", "default": True},
+                },
             ),
             Skill(
                 "artifact_migrate_from_bus",
@@ -514,7 +654,7 @@ class StoreAgent(BaseAgent):
             metadata_filter = _parse_metadata_filter(args.get("metadata"))
             since = parse_timestamp(args.get("since"))
         except ValueError as exc:
-            return {"error": str(exc)}
+            return artifact_error("invalid", str(exc))
         items = await self._backend.list(
             session_id=str(args.get("session_id") or ""),
             kind=str(args.get("kind") or ""),
@@ -528,94 +668,94 @@ class StoreAgent(BaseAgent):
         # only checks for the top-level "error" key happily render
         # an "outage" envelope as a (corrupted) artifact list.
         if isinstance(items, dict) and "error" in items:
-            return items
+            return skill_artifact_result(items)
         return {"artifacts": items}
 
     @handler("artifact_metadata")
     async def handle_artifact_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
-        return await self._backend.metadata(artifact_id)
+            return artifact_error("invalid", "id is required")
+        return skill_artifact_result(await self._backend.metadata(artifact_id))
 
     @handler("artifact_get")
     async def handle_artifact_get(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
+            return artifact_error("invalid", "id is required")
         try:
             offset = _int_arg(args, "offset", 0)
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
-            return {"error": str(exc)}
-        return await self._backend.get(
+            return artifact_error("invalid", str(exc))
+        return skill_artifact_result(await self._backend.get(
             artifact_id, offset=offset, max_chars=max_chars,
-        )
+        ))
 
     @handler("artifact_head")
     async def handle_artifact_head(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
+            return artifact_error("invalid", "id is required")
         try:
             lines = _int_arg(args, "lines", 80)
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
-            return {"error": str(exc)}
-        return await self._backend.head(
+            return artifact_error("invalid", str(exc))
+        return skill_artifact_result(await self._backend.head(
             artifact_id, lines=lines, max_chars=max_chars,
-        )
+        ))
 
     @handler("artifact_tail")
     async def handle_artifact_tail(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
+            return artifact_error("invalid", "id is required")
         try:
             lines = _int_arg(args, "lines", 80)
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
-            return {"error": str(exc)}
-        return await self._backend.tail(
+            return artifact_error("invalid", str(exc))
+        return skill_artifact_result(await self._backend.tail(
             artifact_id, lines=lines, max_chars=max_chars,
-        )
+        ))
 
     @handler("artifact_grep")
     async def handle_artifact_grep(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
+            return artifact_error("invalid", "id is required")
         pattern = str(args.get("pattern") or "")
         if not pattern:
-            return {"error": "pattern is required"}
+            return artifact_error("invalid", "pattern is required")
         try:
             context_lines = _int_arg(args, "context_lines", 10)
             max_matches = _int_arg(args, "max_matches", 10)
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
-            return {"error": str(exc)}
-        return await self._backend.grep(
+            return artifact_error("invalid", str(exc))
+        return skill_artifact_result(await self._backend.grep(
             artifact_id,
             pattern=pattern,
             context_lines=context_lines,
             max_matches=max_matches,
             max_chars=max_chars,
-        )
+        ))
 
     @handler("artifact_excerpt")
     async def handle_artifact_excerpt(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
-            return {"error": "id is required"}
+            return artifact_error("invalid", "id is required")
         try:
             start = _required_int(args, "start_line")
             end = _required_int(args, "end_line")
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
-            return {"error": str(exc)}
-        return await self._backend.excerpt(
+            return artifact_error("invalid", str(exc))
+        return skill_artifact_result(await self._backend.excerpt(
             artifact_id, start_line=start, end_line=end, max_chars=max_chars,
-        )
+        ))
 
     # -- artifact write skill ---------------------------------------------
 
@@ -623,13 +763,15 @@ class StoreAgent(BaseAgent):
     async def handle_artifact_create(self, args: dict[str, Any]) -> dict[str, Any]:
         kind = str(args.get("kind") or "").strip()
         if not kind:
-            return {"error": "kind is required"}
+            return artifact_error("invalid", "kind is required")
+        if kind == "distillation":
+            return artifact_error("invalid", "kind='distillation' is reserved; use artifact_distill")
         title = str(args.get("title") or "").strip()
         if not title:
-            return {"error": "title is required"}
+            return artifact_error("invalid", "title is required")
         content = args.get("content")
         if not isinstance(content, str):
-            return {"error": "content must be a string"}
+            return artifact_error("invalid", "content must be a string")
         # ``key in args`` rather than ``args.get(...) or default`` so a
         # caller-supplied falsey-but-invalid value (e.g.
         # ``metadata: []`` or ``source_artifacts: 0``) still trips the
@@ -637,15 +779,27 @@ class StoreAgent(BaseAgent):
         # to the default and waved through.
         metadata = args["metadata"] if "metadata" in args else {}
         if not isinstance(metadata, dict):
-            return {"error": "metadata must be an object"}
+            return artifact_error("invalid", "metadata must be an object")
         sources = args["source_artifacts"] if "source_artifacts" in args else []
         if not isinstance(sources, list):
-            return {"error": "source_artifacts must be an array"}
+            return artifact_error("invalid", "source_artifacts must be an array")
         # ``id`` overlaps with the bus's wire field name; "" → auto.
         artifact_id = str(args.get("id") or "").strip()
         ttl = str(args.get("ttl") or "").strip() or None
         try:
-            return await self._backend.create(
+            retry = _optional_string(args, "idempotency_key")
+            hold = args.get("hold")
+            options = {}
+            if retry is not None or hold is not None:
+                local = self._local_authority()
+                if local is None:
+                    return _authority_unavailable()
+                backend = local
+                options["idempotency_key"] = retry
+                options["hold"] = hold
+            else:
+                backend = self._backend
+            return skill_artifact_result(await backend.create(
                 kind=kind,
                 title=title,
                 content=content,
@@ -657,9 +811,146 @@ class StoreAgent(BaseAgent):
                 source_artifacts=[str(s) for s in sources],
                 artifact_id=artifact_id,
                 ttl=ttl,
-            )
+                **options,
+            ))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
         except NotImplementedError as exc:
-            return {"error": str(exc)}
+            return artifact_error("unavailable", str(exc))
+
+    def _local_authority(self) -> LocalArtifactStore | None:
+        backend = self._backend
+        if isinstance(backend, CompositeArtifactBackend):
+            backend = backend.local
+        return backend if isinstance(backend, LocalArtifactStore) else None
+
+    @handler("artifact_import")
+    async def handle_artifact_import(self, args: dict[str, Any]) -> dict[str, Any]:
+        secret = os.environ.get("KHONLIANG_STORE_IMPORT_SECRET")
+        rows = args.get("rows")
+        dry_run = args.get("dry_run", False)
+        timestamp = args.get("operator_timestamp")
+        nonce = args.get("operator_nonce")
+        signature = args.get("operator_signature")
+        if not (
+            secret and isinstance(rows, list) and type(dry_run) is bool
+            and type(timestamp) is int and abs(int(time.time()) - timestamp) <= 300
+            and isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)
+            and isinstance(signature, str) and re.fullmatch(r"[0-9a-f]{64}", signature)
+        ):
+            return artifact_error("invalid", "operator import authorization required")
+        try:
+            expected = await asyncio.to_thread(
+                operator_import_signature, secret, rows, dry_run, timestamp, nonce,
+            )
+        except (TypeError, ValueError):
+            return artifact_error("invalid", "operator import payload is not valid JSON")
+        if not hmac.compare_digest(signature, expected):
+            return artifact_error("invalid", "operator import authorization required")
+        local = self._local_authority()
+        return await local.import_rows(rows, dry_run=dry_run, nonce=nonce) if local else _authority_unavailable()
+
+    @handler("artifact_reserve")
+    async def handle_artifact_reserve(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.reserve(
+                _required_string(args, "kind"),
+                _required_string(args, "producer", allow_empty=True),
+                _required_string(args, "session_id", allow_empty=True),
+                None if args.get("ttl") is None else _required_int(args, "ttl"),
+                idempotency_key=_optional_string(args, "idempotency_key"),
+            )
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_commit")
+    async def handle_artifact_commit(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.commit(
+                _required_string(args, "id"), _required_string(args, "content", allow_empty=True),
+                title=_optional_string(args, "title"), metadata=args.get("metadata"),
+                hold=args.get("hold"),
+            )
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_hold")
+    async def handle_artifact_hold(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.hold(
+                *(_required_string(args, key) for key in ("id", "holder", "reason")),
+                lease_seconds=args.get("lease_seconds"),
+            )
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_release")
+    async def handle_artifact_release(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.release(_required_string(args, "id"), _required_string(args, "holder"))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_holds")
+    async def handle_artifact_holds(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.holds(_required_string(args, "id"))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_distill")
+    async def handle_artifact_distill(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.distill(_required_string(args, "id"), **_distill_args(args, 4000))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("artifact_distill_many")
+    async def handle_artifact_distill_many(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        ids = args.get("ids")
+        if not isinstance(ids, list) or not ids or any(not isinstance(aid, str) or not aid for aid in ids):
+            return artifact_error("invalid", "ids must be a nonempty array of artifact IDs")
+        try:
+            return await local.distill_many(ids, **_distill_args(args, 8000))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("store_maintenance")
+    async def handle_store_maintenance(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = args.get("action", "report")
+        dry_run = args.get("dry_run", True)
+        if action not in ("report", "sweep"):
+            return artifact_error("invalid", "action must be report or sweep")
+        if type(dry_run) is not bool:
+            return artifact_error("invalid", "dry_run must be a boolean")
+        policy = self._lifecycle_policy
+        if policy is None:
+            return artifact_error("unavailable", "invalid Store lifecycle configuration")
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        return await local.maintenance(policy, action, dry_run)
 
     # -- artifact migration ----------------------------------------------
 
@@ -674,12 +965,9 @@ class StoreAgent(BaseAgent):
         surface), pulls each artifact's content with
         ``backend.get(id, max_chars=large)``, then calls
         ``LocalArtifactStore.create(artifact_id=...)`` so ids are
-        preserved. Idempotent: a duplicate-id INSERT raises
-        :class:`sqlite3.IntegrityError`, which the local backend
-        translates into an error envelope of the form
-        ``{"error": "duplicate artifact id: <sqlite message>"}``;
-        ``_migrate_one`` recognizes the prefix and counts those
-        responses as ``skipped``.
+        preserved. This legacy path skips duplicate IDs without
+        reconciliation; use operator-only ``artifact_import`` for
+        byte-complete, verified migration.
 
         Single-page migration. The bus's list endpoint takes no
         cursor, so this skill processes only the first ``limit``
@@ -1130,16 +1418,54 @@ async def _migrate_one(
         # iterating instead of taking down the whole skill.
         return f"create failed: {exc}"
     if isinstance(result, dict) and "error" in result:
-        err = result["error"]
-        if "duplicate artifact id" in err:
+        error = result["error"]
+        message = error.get("message", "") if isinstance(error, dict) else error
+        if message == "duplicate artifact id":
             return "skipped"
-        return f"create failed: {err}"
+        return f"create failed: {message}"
     return "copied"
 
 
 def _required_id(args: dict[str, Any]) -> str:
-    """Pull and trim the ``id`` arg; empty / missing returns ''."""
-    return str(args.get("id") or "").strip()
+    """Preserve literal IDs, including any imported legacy whitespace."""
+    return str(args.get("id") or "")
+
+def _required_string(args: dict[str, Any], key: str, *, allow_empty: bool = False) -> str:
+    value = args.get(key)
+    if not isinstance(value, str) or (not allow_empty and not value):
+        raise ValueError(f"{key} must be {'a string' if allow_empty else 'a nonempty string'}")
+    return value
+
+
+def _optional_string(args: dict[str, Any], key: str) -> str | None:
+    return None if args.get(key) is None else _required_string(args, key, allow_empty=True)
+
+
+def _authority_unavailable() -> dict[str, Any]:
+    return artifact_error("unavailable", "artifact operation requires a local or composite Store backend")
+
+
+def _distill_parameters(default_chars: int) -> dict[str, Any]:
+    return {
+        "mode": {"type": "string", "default": "brief"},
+        "purpose": {"type": "string", "default": ""},
+        "max_chars": {"type": "integer", "default": default_chars},
+        "cache": {"type": "boolean"},
+        "cache_ttl_seconds": {"type": "integer"},
+    }
+
+
+def _distill_args(args: dict[str, Any], default_chars: int) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "mode": "brief" if "mode" not in args else _required_string(args, "mode", allow_empty=True),
+        "purpose": "" if "purpose" not in args else _required_string(args, "purpose", allow_empty=True),
+        "max_chars": _int_arg(args, "max_chars", default_chars),
+    }
+    if "cache" in args:
+        result["cache"] = _bool_arg(args, "cache", False)
+    if args.get("cache_ttl_seconds") is not None:
+        result["cache_ttl_seconds"] = _required_int(args, "cache_ttl_seconds")
+    return result
 
 
 def _coerce_int(name: str, value: Any) -> int:
