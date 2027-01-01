@@ -59,7 +59,8 @@ class FuzzyQuery:
 
     @classmethod
     def parse(cls, query: str) -> FuzzyQuery:
-        terms = tuple(dict.fromkeys(_WORD.findall(unicodedata.normalize("NFC", query).lower())))
+        # Fold like unicode61 so accented query words still get OCR variants.
+        terms = tuple(dict.fromkeys(map(_key, _WORD.findall(unicodedata.normalize("NFC", query)))))
         if not 1 <= len(terms) <= _MAX_TERMS:
             raise DocumentResponseError("invalid", f"fuzzy search requires 1–{_MAX_TERMS} distinct plain-text terms")
         groups = []
