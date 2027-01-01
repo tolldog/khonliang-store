@@ -24,13 +24,16 @@ _ISO = re.compile(r"([0-9]{4})(?:-([0-9]{2})(?:-([0-9]{2}))?)?")
 _NUMERIC_DATE = re.compile(r"([0-9]{1,2})([/.-])([0-9]{1,2})\2([0-9]{4})")
 _DECIMAL = re.compile(r"[+-]?(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)")
 _DOLLARS = re.compile(r"(.+?)\s+dollars?(?:\s+(?:and\s+)?(.+?)\s+cents?)?")
-_COUNT_UNIT = re.compile(r"\s*(?:acres?|years?(?:\s+old)?|yrs?\.?)\Z")
-_TOKEN = re.compile(r"[^\W_]+(?:[.,][0-9]+)*|[^\s]", re.UNICODE)
+_DOLLAR_PAIR = re.compile(r"([^()]+?)\s*\((\$[^()]+)\)(\s+dollars?)?")
+_COUNT_UNIT = re.compile(r"\b(?:acres?|years?(?:\s+old)?|yrs?\.?)\Z")
+_TOKEN = re.compile(r"[^\W_]+(?:[.,][0-9]+)*|[^\s]")
 _ORDINAL_DIGITS = re.compile(r"([0-9]{1,2})(st|nd|rd|th)")
 _UNCERTAIN = re.compile(r"\b(?:about|approx(?:imately)?|ca|circa|between|either|or|roughly|at least|at most|"
-                        r"more than|less than|estimated)\b|[?~±]")
+                        r"more than|less than|estimated|per|each|a head)\b|[?~±]")
+_AD = re.compile(r"\ba\.?\s*d\.?(?!\w)")
+_OLD_STYLE = re.compile(r"\b(?:o\.?\s*s\.?|old style|julian)(?!\w)")
 _DASHES = str.maketrans({"–": " - ", "—": " - ", "−": "-", "‐": "-", "‑": "-", "&": " and "})
-_WORDS = _SMALL.keys() | _TENS.keys() | _SCALES.keys() | {"hundred", "and", "a"}
+_NUMBER_WORDS = _SMALL.keys() | _TENS.keys() | _SCALES.keys() | {"hundred"}
 _PRECISION = {4: "year", 7: "month", 10: "day"}
 
 
@@ -43,13 +46,13 @@ def _small(words):
 
 
 def _hundreds(words):
-    if len(words) >= 2 and words[1] == "hundred" and 1 <= _SMALL.get(words[0], 0) <= 9:
+    if len(words) >= 2 and words[1] == "hundred" and (lead := _SMALL.get(words[0], 0)):
         rest = words[2:]
         if not rest:
-            return _SMALL[words[0]] * 100
+            return lead * 100
         remainder = _small(rest[1:] if rest[0] == "and" else rest)
         if remainder:
-            return _SMALL[words[0]] * 100 + remainder
+            return lead * 100 + remainder
         return None
     return _small(words)
 
@@ -64,7 +67,7 @@ def _written(text):
         scale = _SCALES[word]
         lead_start = start + 1 if start < i and start and words[start] == "and" else start
         lead = _hundreds(words[lead_start:i])
-        if not lead or scale >= last_scale:
+        if not lead or lead >= 1000 or scale >= last_scale:
             return None
         total += lead * scale
         start, last_scale = i + 1, scale
@@ -96,6 +99,10 @@ def _number(text):
 
 
 def _money(text, *, bare=False):
+    if match := _DOLLAR_PAIR.fullmatch(text):
+        stated = _money(match[1] + (match[3] or ""), bare=True)
+        repeated = _money(match[2])
+        return stated if stated is not None and stated == repeated else None
     if text.startswith("$"):
         amount = _scalar(text[1:])
     elif match := _DOLLARS.fullmatch(text):
@@ -110,27 +117,17 @@ def _money(text, *, bare=False):
         return Decimal(cents) / 100 if cents is not None and cents % 1 == 0 and cents >= 0 else None
     else:
         amount = _number(text) if bare else None
-    return amount if amount is not None and amount * 100 % 1 == 0 else None
+    return amount if amount is not None and amount >= 0 and amount * 100 % 1 == 0 else None
 
 
 def _year(text):
     text = _YEAR_PREFIX.sub("", text.strip())
-    if re.fullmatch(r"[0-9]{4}", text):
-        return int(text) or None
-    year = _written(text)
-    if year is None:
-        # Older sources also use forms such as "eighteen hundred and fifty-four".
-        lead, sep, tail = text.partition(" hundred")
-        if sep and 10 <= _SMALL.get(lead, 0) <= 19:
-            tail = tail.strip().removeprefix("and ")
-            remainder = _written(tail) if tail else 0
-            if remainder is not None and remainder < 100:
-                year = _SMALL[lead] * 100 + remainder
-    return year if year is not None and 1000 <= year <= 9999 else None
+    year = int(text) if re.fullmatch(r"[0-9]{4}", text) else _written(text)
+    return year if year and year <= 9999 else None
 
 
 def _day(text):
-    text = text.strip().removeprefix("the ").removesuffix(" day of").removesuffix(" day")
+    text = text.removeprefix("the ").removeprefix("this ").removesuffix(" of").removesuffix(" day").strip()
     if match := _ORDINAL_DIGITS.fullmatch(text):
         day = int(match[1])
         suffix = "th" if 11 <= day % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
@@ -185,7 +182,9 @@ def _calendar(text):
 def _parse(kind, text, *, bare=False):
     if kind in {"date", "year"}:
         value = _calendar(text)
-        return int(value[:4]) if kind == "year" and value is not None else value
+        if value is None or not 1500 <= (year := int(value[:4])) <= 2100:
+            return None
+        return year if kind == "year" else value
     if kind == "money":
         return _money(text, bare=bare)
     return _number(text)
@@ -201,40 +200,54 @@ def _quoted(kind, text):
         return {whole}
     date_kind = kind in {"date", "year"}
     connectors = {"the", "day", "of", "in", "year", "our", "lord"} if date_kind else set()
-    words = _WORDS | connectors | {"to", "through"}
+    number_words = _NUMBER_WORDS | _ORDINALS.keys() if date_kind else _NUMBER_WORDS
+    words = number_words | connectors | {"a", "and", "to", "through"}
     if date_kind:
-        words |= _MONTHS.keys() | _ORDINALS.keys()
+        words |= _MONTHS.keys()
     elif kind == "money":
         words |= {"dollar", "dollars", "cent", "cents"}
     else:
         words |= {"acre", "acres", "year", "years", "yr", "yrs", "old"}
     punctuation = {"-", "+", "/", "."} | ({"$", "(", ")"} if not date_kind else set())
     start = end = None
+    has_number = False
     candidates = set()
 
-    def consume(start, end):
-        if start is not None:
-            fragment = text[start:end].rstrip(" .,")
-            fragment = re.sub(r"^(?:to|through)\s+|\s+(?:to|through)$", "", fragment)
-            if date_kind:
-                fragment = re.sub(r"^(?:in|of|the)\s+", "", fragment)
-                fragment = re.sub(r"\s+(?:in|of|the)$", "", fragment)
-            if (value := _parse(kind, fragment)) is not None:
-                candidates.add(value)
+    def consume(next_word=""):
+        if not has_number:
+            return True
+        fragment = text[start:end]
+        if next_word.isalpha() and not fragment.endswith((".", ",")):
+            # An unknown word after a numeric run might be a garbled continuation.
+            return False
+        fragment = fragment.rstrip(" .,")
+        fragment = re.sub(r"^(?:to|through)\s+|\s+(?:to|through)$", "", fragment)
+        if date_kind:
+            fragment = re.sub(r"^(?:in|of|the)\s+", "", fragment)
+            fragment = re.sub(r"\s+(?:in|of|the)$", "", fragment)
+        value = _parse(kind, fragment)
+        if value is None:
+            return False
+        candidates.add(value)
+        return True
 
     for token in _TOKEN.finditer(text):
         word = token[0]
+        # Include garbled digit strings such as 1S54, so a valid second number
+        # cannot mask an earlier run that we could not interpret.
+        numeric = word in number_words or any(char.isdecimal() for char in word)
         comma_in_date = date_kind and word == "," and start is not None
-        if (word in words or word in punctuation or comma_in_date or _DECIMAL.fullmatch(word)
-                or (date_kind and _ORDINAL_DIGITS.fullmatch(word))):
+        if numeric or word in words or word in punctuation or comma_in_date:
             if start is None:
                 start = token.start()
             end = token.end()
+            has_number |= numeric
         else:
-            consume(start, end)
+            if not consume(word):
+                return set()
             start = end = None
-    consume(start, end)
-    return candidates
+            has_number = False
+    return candidates if consume() else set()
 
 
 def fact_normalization(kind, value, quote):
@@ -243,6 +256,11 @@ def fact_normalization(kind, value, quote):
     text = _clean(str(value))
     if _UNCERTAIN.search(evidence) or _UNCERTAIN.search(text):
         return {"normalized": None, "normalize_reason": "ambiguous"}
+    if kind in {"date", "year"}:
+        if _OLD_STYLE.search(evidence) or _OLD_STYLE.search(text):
+            return {"normalized": None, "normalize_reason": "unsupported_calendar"}
+        evidence = _AD.sub(" ", evidence).strip()
+        text = _AD.sub(" ", text).strip()
     candidates = _quoted(kind, evidence)
     if len(candidates) != 1:
         return {"normalized": None, "normalize_reason": "ambiguous" if candidates else "unparsed"}

@@ -220,11 +220,14 @@ cannot be verified become null and are listed with `path` and `reason` in
 verified fields only, and `needs_review` is true if any selected OCR page is flagged.
 
 For fields with a normalizer, Store keeps `value`, `evidence`, and `span` as
-before and adds `normalized` without another model call. The result must be
-supported by the evidence quote. `money`, `number` (including acres), and
-`year` return JSON numbers; `date` returns an ISO string (`YYYY`, `YYYY-MM`,
-or `YYYY-MM-DD`). Dates and years carry `normalize_precision`; a failed or
-ambiguous parse keeps the original fact with `normalized: null` and a
+before and adds `normalized` without another model call. These annotations
+are extra keys on stored facts, beyond the profile schema used to validate
+the underlying fact. The result must be supported by the evidence quote.
+`money`, `number` (including acres), and `year` return JSON numbers; `date`
+returns an ISO string (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`). Dates and years
+carry `normalize_precision` and are normalized only for years 1500–2100.
+Explicit Old Style (Julian) dates are not normalized or converted. A failed
+or ambiguous parse keeps the original fact with `normalized: null` and a
 `normalize_reason`. Field search returns the artifact, document and version
 IDs, page, path, value, span, and any normalization annotation. Date ranges
 match partial dates that overlap the requested range: `field=signing_date`,
