@@ -122,9 +122,11 @@ viewer clients. `blob_search` lists registrations by metadata or searches
 current OCR sections and returns their page numbers.
 
 `doc_publish_extraction` publishes literal text in one `Page N` section per
-page. Later batches for the same extractor and version extend or replace pages;
-`doc_extraction_get` returns the latest extraction or its requested available
-pages. Pinned page sections can be quoted with `artifact_excerpt(mode="cite")`.
+page. Later batches for the same raw bytes and extractor version extend or
+replace pages. `doc_extraction_get` returns the latest matching extraction or
+its requested available pages. Both skills can take a `version_id` to verify
+they target the intended raw bytes. Pinned page sections can be quoted with
+`artifact_excerpt(mode="cite")`.
 
 `blob_link` adds a registration for existing bytes. `blob_unlink` refuses held
 registrations; after the last unlink, `blob_gc` reports or collects blobs past

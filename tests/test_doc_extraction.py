@@ -1,4 +1,6 @@
 import hashlib
+import sqlite3
+from contextlib import closing
 
 import pytest
 
@@ -62,3 +64,52 @@ async def test_paged_extraction_union_search_retry_and_pinned_citation(blob_agen
         "blob_id": registered["blob_id"], "version_id": second["version_id"],
     })
     assert version_location["document_id"] == registered["document_id"]
+
+
+async def test_pinned_extraction_does_not_reuse_pages_from_previous_raw_digest(blob_agent):
+    harness, root, db = blob_agent
+    path_a = make_pdf(root / "older.pdf", 2)
+    path_b = make_pdf(root / "newer.pdf", 3)
+    original = await harness.call("blob_put", {**REGISTRATION, "path": str(path_a), "source_locator": "ledger:1"})
+    conflict = await harness.call("blob_put", {**REGISTRATION, "path": str(path_b), "source_locator": "ledger:1"})
+    assert conflict["error"]["code"] == "conflict"
+    replacement = await harness.call("blob_put", {**REGISTRATION, "path": str(path_b), "source_locator": "ledger:2"})
+
+    doc_id = original["document_id"]
+    recipe = {"document_id": doc_id, "extractor": "regional-ocr", "extractor_version": "1"}
+    raw = await harness.call("artifact_excerpt", {"mode": "outline", "document_id": doc_id})
+    old_pin = raw["version_id"]
+    first = await harness.call("doc_publish_extraction", {
+        **recipe, "version_id": old_pin, "model": "model-a",
+        "pages": [{"page_no": 1, "text": "Text from the old PDF.", "needs_review": False}],
+    })
+    assert first["created"]
+    cached = await harness.call("doc_extraction_get", {**recipe, "version_id": old_pin})
+    assert cached["pages"][0]["text"] == "Text from the old PDF."
+
+    # Registration replacement is not exposed by blob_put. Establish a new
+    # raw head directly so retained OCR and new bytes share a single lineage.
+    new_pin = "ver_000000000000000000000001"
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute(
+            """INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_sha256, extractor,
+                                        extractor_version, source_locator, created_at)
+               SELECT ?, document_id, tree_hash, ?, extractor, extractor_version, source_locator, created_at
+               FROM doc_versions WHERE version_id = ?""", (new_pin, replacement["sha256"], old_pin),
+        )
+        conn.execute("UPDATE blob_registrations SET body_hash = ? WHERE document_id = ?",
+                     (replacement["sha256"], doc_id))
+        conn.execute("UPDATE documents SET head_version_id = ? WHERE document_id = ?", (new_pin, doc_id))
+
+    assert (await harness.call("doc_extraction_get", {**recipe, "version_id": old_pin}))["error"]["code"] == "not_found"
+    assert (await harness.call("doc_extraction_get", {**recipe, "version_id": new_pin}))["error"]["code"] == "not_found"
+    detail = await harness.call("blob_metadata", {"blob_id": replacement["blob_id"]})
+    assert detail["extractions"] == []
+
+    second = await harness.call("doc_publish_extraction", {
+        **recipe, "version_id": new_pin, "model": "model-a",
+        "pages": [{"page_no": 3, "text": "Text from the new PDF.", "needs_review": False}],
+    })
+    assert second["created"] and [section["page_no"] for section in second["sections"]] == [3]
+    cached = await harness.call("doc_extraction_get", {**recipe, "version_id": new_pin})
+    assert [(page["page_no"], page["text"]) for page in cached["pages"]] == [(3, "Text from the new PDF.")]

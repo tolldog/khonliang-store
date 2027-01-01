@@ -224,7 +224,9 @@ def _blob_skills() -> list[Skill]:
     }
     identifier = {"blob_id": required_string}
     selector = {"blob_id": string, "document_id": string}
-    extraction = {**selector, "extractor": required_string, "extractor_version": required_string}
+    extraction = {
+        **selector, "version_id": string, "extractor": required_string, "extractor_version": required_string,
+    }
     specs = [
         ("blob_put", "Register an image or PDF from exactly one allowed path, HTTP(S) URL or base64 body.",
          {**registration, "path": string, "url": string, "content_b64": string}),

@@ -144,7 +144,8 @@ def search_blobs(
             return {"hits": [], "truncated": False}
         columns += ", d.head_version_id, s.heading, snippet(doc_fts, -1, '[', ']', '…', 16)"
         joins += """
-            JOIN doc_sections s ON s.version_id = d.head_version_id AND s.page_metadata_json IS NOT NULL
+            JOIN doc_versions v ON v.version_id = d.head_version_id AND v.raw_sha256 = r.body_hash
+            JOIN doc_sections s ON s.version_id = v.version_id AND s.page_metadata_json IS NOT NULL
             JOIN doc_search_rows sr ON sr.version_id = s.version_id AND sr.ordinal = s.ordinal AND sr.active = 1
             JOIN doc_fts ON doc_fts.rowid = sr.rowid"""
         clauses.append("doc_fts MATCH ?")

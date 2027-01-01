@@ -166,7 +166,7 @@ _BLOB_MEDIA = (
     "ALTER TABLE doc_versions ADD COLUMN extraction_model TEXT",
     "ALTER TABLE doc_versions ADD COLUMN extraction_selected_at REAL",
     """CREATE INDEX idx_doc_extraction_selected
-       ON doc_versions(document_id, extractor, extractor_version, extraction_selected_at DESC)
+       ON doc_versions(document_id, raw_sha256, extractor, extractor_version, extraction_selected_at DESC)
        WHERE extraction_selected_at IS NOT NULL""",
     "ALTER TABLE doc_sections ADD COLUMN page_metadata_json TEXT",
     "CREATE INDEX idx_doc_sections_body ON doc_sections(body_hash)",

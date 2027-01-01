@@ -383,8 +383,10 @@ class BlobStore:
                       v.created_at, count(*), sum(json_extract(s.page_metadata_json, '$.needs_review'))
                FROM blob_registrations r JOIN doc_versions v USING(document_id)
                JOIN doc_sections s USING(version_id)
-               WHERE r.body_hash = ? AND v.extraction_selected_at IS NOT NULL AND v.version_id = (
+               WHERE r.body_hash = ? AND v.raw_sha256 = r.body_hash
+               AND v.extraction_selected_at IS NOT NULL AND v.version_id = (
                    SELECT winner.version_id FROM doc_versions winner WHERE winner.document_id = v.document_id
+                   AND winner.raw_sha256 = v.raw_sha256
                    AND winner.extractor = v.extractor AND winner.extractor_version = v.extractor_version
                    AND winner.extraction_selected_at IS NOT NULL
                    ORDER BY winner.extraction_selected_at DESC, winner.rowid DESC LIMIT 1)
@@ -578,12 +580,12 @@ class BlobStore:
         return row
 
     @staticmethod
-    def _latest(conn, document_id, extractor, extractor_version):
+    def _latest(conn, document_id, digest, extractor, extractor_version):
         return conn.execute(
             """SELECT version_id, created_at, extraction_model FROM doc_versions
-               WHERE document_id = ? AND extractor = ? AND extractor_version = ?
+               WHERE document_id = ? AND raw_sha256 = ? AND extractor = ? AND extractor_version = ?
                AND extraction_selected_at IS NOT NULL ORDER BY extraction_selected_at DESC, rowid DESC LIMIT 1""",
-            (document_id, extractor, extractor_version),
+            (document_id, digest, extractor, extractor_version),
         ).fetchone()
 
     @staticmethod
@@ -593,7 +595,8 @@ class BlobStore:
                WHERE version_id = ? ORDER BY ordinal""", (version_id,),
         )
 
-    def publish(self, conn, *, extractor, extractor_version, model, pages, blob_id=None, document_id=None):
+    def publish(self, conn, *, extractor, extractor_version, model, pages, blob_id=None, document_id=None,
+                version_id=None):
         _str(extractor, "extractor", 128)
         _str(extractor_version, "extractor_version", 128)
         _str(model, "model", 256)
@@ -602,7 +605,7 @@ class BlobStore:
         if not isinstance(pages, list) or not pages:
             raise DocumentInvalid("pages must be a nonempty array")
         with storage._write(conn):
-            doc, digest, head, locator, count = self._target(conn, blob_id, document_id)
+            doc, digest, head, locator, count = self._target(conn, blob_id, document_id, version_id)
             incoming = {}
             missing = {}
             input_size = 0
@@ -633,7 +636,7 @@ class BlobStore:
                 ).fetchone():
                     missing[body_hash] = body
                 incoming[number] = body_hash, len(body), metadata
-            latest = self._latest(conn, doc, extractor, extractor_version)
+            latest = self._latest(conn, doc, digest, extractor, extractor_version)
             union = {int(heading[5:]): (body_hash, size, metadata)
                      for _, heading, body_hash, size, metadata in self._page_rows(conn, latest[0])} if latest else {}
             union.update(incoming)
@@ -678,16 +681,17 @@ class BlobStore:
                 index_version(conn, version, head)
             return result
 
-    def extraction(self, conn, *, extractor, extractor_version, pages=None, blob_id=None, document_id=None):
+    def extraction(self, conn, *, extractor, extractor_version, pages=None, blob_id=None, document_id=None,
+                   version_id=None):
         _str(extractor, "extractor", 128)
         _str(extractor_version, "extractor_version", 128)
-        doc, _, _, _, count = self._target(conn, blob_id, document_id)
+        doc, digest, _, _, count = self._target(conn, blob_id, document_id, version_id)
         wanted = None
         if pages is not None:
             if not isinstance(pages, list) or not pages:
                 raise DocumentInvalid("pages must be a nonempty array of page numbers")
             wanted = {_int(page, "page_no", 1, count) for page in pages}
-        latest = self._latest(conn, doc, extractor, extractor_version)
+        latest = self._latest(conn, doc, digest, extractor, extractor_version)
         if latest is None:
             raise DocumentNotFound("extraction not found")
         version, created_at, model = latest
