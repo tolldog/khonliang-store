@@ -87,8 +87,9 @@ async def test_derived_search_matches_source_registration_filters_and_preserves_
 
     detail = await harness.call("blob_metadata", {"blob_id": blob_id})
     assert len(detail["derived"]) == 2
-    assert {(row["document_id"], row["kind"], row["model"]) for row in detail["derived"]} == {
-        (photo_text["document_id"], "photo_description", "vision-a"),
-        (annotation["document_id"], "photo_annotation", "vision-b"),
+    assert {(row["document_id"], row["project"], row["version_id"], row["artifact_id"], row["kind"], row["model"])
+            for row in detail["derived"]} == {
+        (photo_text["document_id"], "processors", photo_text["version_id"], repeat["id"], "photo_description", "vision-a"),
+        (annotation["document_id"], "processors", annotation["version_id"], annotation["id"], "photo_annotation", "vision-b"),
     }
     assert all(row["created_at"] for row in detail["derived"])
