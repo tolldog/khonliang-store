@@ -22,7 +22,7 @@ from typing import Any, Optional
 
 @dataclass(frozen=True)
 class ArtifactRef:
-    """Stable handle to an artifact stored elsewhere (today: bus)."""
+    """Stable handle to an artifact in Store."""
 
     id: str
     view_hint: str = ""
@@ -32,13 +32,8 @@ class ArtifactRef:
 class Tab:
     """A single rendered artifact within a session.
 
-    Carries the prefetched artifact payload directly. Per the FR's
-    "render fetches from bus/store" line we did consider fetching
-    on every browser GET; we pre-fetch instead because it (a)
-    avoids reaching from the HTTP-server thread back into the
-    agent's asyncio loop and (b) gives the user a stable view of
-    the artifact at display() time. A future ``refresh`` skill can
-    re-fetch and rebuild the tab if a live-view contract is needed.
+    Prefetching avoids crossing from the HTTP server thread into the agent's
+    event loop and gives the user a snapshot of the artifact at display time.
     """
 
     tab_id: str

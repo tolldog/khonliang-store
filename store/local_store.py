@@ -1,20 +1,4 @@
-"""Local SQLite-backed artifact store.
-
-Owns the data: full schema lives in store's own SQLite file, no
-shared-DB coupling with the bus. Implements every read method on
-:class:`ArtifactBackend` plus the new ``create()`` write surface.
-
-Phase 4a is the "writes work locally; reads from local-only" slice.
-Phase 4b adds :class:`CompositeArtifactBackend` that unions
-LocalArtifactStore with the bus-backed read fallback so the
-existing bus-resident corpus remains visible while the new
-write-path bakes in.
-
-Response shapes mirror what :class:`BusBackedArtifactStore`
-emits, so consumers (the viewer's prefetch path, the
-``handle_artifact_*`` skill handlers) don't see a difference
-when the backend swaps.
-"""
+"""Store's SQLite authority for artifact payloads and metadata."""
 
 from __future__ import annotations
 
@@ -39,16 +23,12 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult, artifact_error
+from store.artifacts import artifact_error
 from store.lifecycle import LifecyclePolicy, run_maintenance
 from store.schema import CREATED_AT_ORDER_KEY, migrate
 
 
-# Match the bus's caps so artifacts written via the local skill
-# can be migrated to / from the bus side without surprise size
-# rejections at the boundary. ``MAX_LIST_LIMIT`` is defined in
-# ``store.artifacts`` (its conceptual home is the bus REST clamp)
-# and re-exported here so existing importers keep working.
+MAX_LIST_LIMIT = 100
 DEFAULT_MAX_CHARS = 4000
 HARD_MAX_CHARS = 20_000
 MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -156,7 +136,7 @@ class _BoundedText:
     end_line: Optional[int] = None
 
 
-class LocalArtifactStore(ArtifactBackend):
+class LocalArtifactStore:
     """SQLite-backed artifact store owned by the store agent.
 
     The connection is opened lazily on first use and closed via
@@ -208,7 +188,7 @@ class LocalArtifactStore(ArtifactBackend):
             # The sweeper manages its own transaction and needs an idle connection.
             return run_maintenance(self._connect(), policy, time.time(), action, dry_run)
 
-    # -- ArtifactBackend writes ------------------------------------------
+    # -- Writes -----------------------------------------------------------
 
     async def create(
         self,
@@ -640,7 +620,7 @@ class LocalArtifactStore(ArtifactBackend):
             _increment_access(conn, ids)
             return {**ref, "distilled_artifact": meta, "digest": digest}
 
-    # -- ArtifactBackend reads -------------------------------------------
+    # -- Reads ------------------------------------------------------------
 
     @staticmethod
     def _store_error_envelope(op: str, exc: sqlite3.Error) -> dict[str, Any]:
@@ -676,7 +656,7 @@ class LocalArtifactStore(ArtifactBackend):
         limit: int = 20,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
-    ) -> ListResult:
+    ) -> list[dict[str, Any]] | dict[str, Any]:
         try:
             return await asyncio.to_thread(
                 self._sync_list, session_id, kind, producer, limit, metadata, since
@@ -691,9 +671,7 @@ class LocalArtifactStore(ArtifactBackend):
         except OverflowError:
             # A metadata integer larger than signed 64 bits can't be
             # bound into SQLite. The skill parser rejects these up
-            # front, but a direct / composite caller can still reach
-            # here — degrade to the same structured envelope rather
-            # than letting OverflowError escape.
+            # front, but direct callers can still reach this guard.
             return {"error": "metadata integer value out of range"}
 
     def _sync_list(
@@ -728,11 +706,7 @@ class LocalArtifactStore(ArtifactBackend):
             # path (``$."<key>"``) so it's always read as a single
             # literal object member — a key containing ``.``/``[]``
             # can't be reinterpreted as a nested-path traversal.
-            # This keeps the local match flat and consistent with
-            # the bus-side ``metadata_matches`` (literal-key) even
-            # for direct backend callers that bypass the handler's
-            # key-charset validation. ``limit`` then applies over
-            # the *matched* set, not a pre-filter page.
+            # ``limit`` applies over the matched set.
             #
             # Booleans need ``json_type`` rather than a value
             # equality: ``json_extract`` coerces a JSON ``true`` to
@@ -741,19 +715,13 @@ class LocalArtifactStore(ArtifactBackend):
             # 1}``. Match the JSON type for bools, and for genuine
             # numbers exclude JSON booleans from the equality so a
             # ``0``/``1`` filter doesn't pick up ``false``/``true``.
-            # Mirrors the bus-side ``_scalar_eq`` guard.
             for key, value in metadata.items():
                 path = _json_member_path(key)
                 if value is None:
                     # A ``None`` filter means "this member is JSON
                     # null". SQL ``json_extract(...) = NULL`` is never
-                    # true (NULL compares unknown), so a naive ``= ?``
-                    # would silently match nothing here while the
-                    # bus-side ``metadata_matches`` matches a stored
-                    # null — a backend divergence. Match the JSON type
-                    # instead; a *missing* member yields ``json_type``
-                    # NULL (not the string ``'null'``) and correctly
-                    # does not match.
+                    # true. Match the JSON type instead; a missing member
+                    # yields SQL NULL, which doesn't equal the string 'null'.
                     clauses.append("json_type(metadata, ?) = 'null'")
                     params.append(path)
                 elif isinstance(value, bool):
@@ -1405,12 +1373,7 @@ def _bound_lines(lines: list[str], max_chars: int, *, truncated: bool) -> _Bound
 
 
 def _view(meta: dict[str, Any], bounded: _BoundedText) -> dict[str, Any]:
-    """Format a bounded read result the same way the bus does.
-
-    Mirrors :func:`bus.artifacts.view_response`'s shape so the
-    response is wire-compatible with what
-    :class:`BusBackedArtifactStore` returns from the same call.
-    """
+    """Format the bounded raw artifact response."""
     payload: dict[str, Any] = {
         "artifact": meta,
         "text": bounded.text,
