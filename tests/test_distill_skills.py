@@ -11,7 +11,7 @@ import httpx
 import pymupdf
 import pytest
 import pytest_asyncio
-from khonliang_bus.testing import AgentTestHarness
+from tests.test_blob_core import StoreHarness
 
 from store.agent import StoreAgent
 from store.distill import catalog, client, registry
@@ -24,7 +24,7 @@ async def distill(tmp_path):
     config = tmp_path / "config.yaml"
     config.write_text("artifacts:\n  backend: local\ndistill:\n  profile_dirs: [profiles]\n", encoding="utf-8")
     (tmp_path / "profiles").mkdir()
-    harness = AgentTestHarness(StoreAgent, config_path=str(config))
+    harness = StoreHarness(StoreAgent, config_path=str(config))
     try:
         yield harness, harness.agent._local_authority(), tmp_path
     finally:
@@ -322,7 +322,7 @@ async def test_batch_persists_item_errors_and_resumes_after_reopen(distill, monk
     job = await local.distill_job_create(config, {"ids": [aid, "missing"], "profile": "generic"})
     assert job["items"] == 2 and (await local.distill_job_status(job["job_id"]))["status"] == "queued"
     await local.close()
-    reopened = AgentTestHarness(StoreAgent, config_path=str(tmp / "config.yaml"))
+    reopened = StoreHarness(StoreAgent, config_path=str(tmp / "config.yaml"))
     local = reopened.agent._local_authority()
     calls = dispatcher(monkeypatch, local, extract)
     try:

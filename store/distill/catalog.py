@@ -13,6 +13,7 @@ from store.distill.evidence import Page, facts
 from store.distill.normalize import date_bounds
 from store.docs import storage
 from store.docs.blobs import _lookup
+from store.sensitivity import PRIVATE, Sensitivity
 from store.docs.search import _fts_error
 
 _PAGE = re.compile(r"Page ([1-9][0-9]*)\Z")
@@ -259,7 +260,7 @@ def _range_filters(args, conditions, params):
             params.append(value)
 
 
-def search(conn, args):
+def search(conn, args, allow_private=True):
     query = _query_arg(args)
     limit = args.get("limit", 20)
     if type(limit) is not int or not 1 <= limit <= 100:
@@ -286,10 +287,18 @@ def search(conn, args):
                        f.value_json, f.span_start, f.span_end, f.normalization_json FROM distill_fields f {join} {where}
                 ORDER BY {rank}f.rowid DESC LIMIT ?""", (*params, limit),
         )
-        return {"hits": [{"artifact_id": aid, "document_id": doc, "version_id": ver, "page": page,
-                          "path": path, "value": json.loads(value), "span": {"page": page, "start": start, "end": end},
-                          **(json.loads(annotation) if annotation is not None else {})}
-                         for aid, doc, ver, page, path, value, start, end, annotation in rows]}
+        hits = []
+        policy = None if allow_private else Sensitivity(conn)
+        for aid, doc, ver, page, path, value, start, end, annotation in rows:
+            hit = {"artifact_id": aid, "document_id": doc, "version_id": ver, "page": page}
+            if policy is not None and policy.private(artifact_id=aid):
+                hit.update(PRIVATE, path=None, value=None)
+            else:
+                hit.update(path=path, value=json.loads(value), span={"page": page, "start": start, "end": end})
+                if annotation is not None:
+                    hit.update(json.loads(annotation))
+            hits.append(hit)
+        return {"hits": hits}
     except sqlite3.OperationalError as exc:
         _fts_error(exc)
         raise
@@ -376,10 +385,11 @@ def finish_item(conn, item, result):
     return {}
 
 
-def job_status(conn, job_id):
+def job_status(conn, job_id, allow_private=True):
     if conn.execute("SELECT 1 FROM distill_jobs WHERE job_id = ?", (job_id,)).fetchone() is None:
         raise DistillError("not_found", "distill job not found")
     items, succeeded, failed, started = [], 0, 0, False
+    policy = None if allow_private else Sensitivity(conn)
     for index, source, aid, error, start, retry_at in conn.execute(
         """SELECT item, source_json, artifact_id, error_json, started_at, retry_at
            FROM distill_job_items WHERE job_id = ? ORDER BY item""",
@@ -387,14 +397,19 @@ def job_status(conn, job_id):
     ):
         started |= start is not None
         item = {"item": index, **json.loads(source), "status": "running" if start is not None else "pending"}
+        hidden = policy is not None and policy.private(artifact_id=aid or item.get("id"),
+                                                      document_id=item.get("document_id"),
+                                                      version_id=item.get("version_id"))
         if aid is not None:
             succeeded += 1
             item.update(artifact_id=aid, status="succeeded")
         elif error is not None:
             failed += 1
-            item.update(error=json.loads(error), status="failed")
+            item.update(error=None if hidden else json.loads(error), status="failed")
         elif start is None and retry_at:
             item["retry_at"] = retry_at
+        if hidden:
+            item.update(PRIVATE)
         items.append(item)
     completed = succeeded + failed
     return {"job_id": job_id, "total": len(items), "completed": completed, "succeeded": succeeded,

@@ -261,9 +261,36 @@ _REVIEW = (
     """CREATE INDEX idx_review_delivery_pending ON review_delivery(next_attempt, seq)
        WHERE delivered_at IS NULL AND last_error IS NOT 'stale' AND last_error IS NOT 'permanent'""",
 )
+_BLOB_SENSITIVITY = (
+    """CREATE TABLE blob_sensitivity_ledger (
+        id INTEGER PRIMARY KEY, blob_id TEXT NOT NULL, document_id TEXT NOT NULL, project TEXT NOT NULL,
+        principal TEXT, origin TEXT NOT NULL, changed_at REAL NOT NULL,
+        old_sensitivity TEXT NOT NULL, new_sensitivity TEXT NOT NULL, reason TEXT NOT NULL
+    )""",
+    """CREATE TRIGGER blob_sensitivity_ledger_no_update BEFORE UPDATE ON blob_sensitivity_ledger
+       BEGIN SELECT RAISE(ABORT, 'blob sensitivity ledger is append-only'); END""",
+    """CREATE TRIGGER blob_sensitivity_ledger_no_delete BEFORE DELETE ON blob_sensitivity_ledger
+       BEGIN SELECT RAISE(ABORT, 'blob sensitivity ledger is append-only'); END""",
+    """CREATE TABLE retired_blob_sensitivity (
+        body_hash TEXT PRIMARY KEY, sensitivity TEXT NOT NULL
+    )""",
+    """CREATE INDEX idx_retired_blob_id ON retired_blob_sensitivity(substr(body_hash, 1, 24))""",
+    """CREATE TABLE blob_document_provenance (
+        document_id TEXT PRIMARY KEY, body_hash TEXT NOT NULL
+    )""",
+    """INSERT INTO blob_document_provenance SELECT document_id, body_hash FROM blob_registrations""",
+    """CREATE TRIGGER remember_blob_document AFTER INSERT ON blob_registrations BEGIN
+        INSERT INTO blob_document_provenance VALUES (NEW.document_id, NEW.body_hash);
+    END""",
+    """UPDATE blobs SET sensitivity = CASE WHEN EXISTS (
+        SELECT 1 FROM blob_registrations r WHERE r.body_hash = blobs.body_hash AND r.sensitivity = 'private'
+    ) THEN 'private' ELSE 'public' END
+    WHERE EXISTS (SELECT 1 FROM blob_registrations r WHERE r.body_hash = blobs.body_hash)""",
+)
+
 _MIGRATIONS = (
     _LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL,
-    _DERIVED_BLOB_DOCUMENTS, _DISTILL_NORMALIZATION, _REVIEW,
+    _DERIVED_BLOB_DOCUMENTS, _DISTILL_NORMALIZATION, _REVIEW, _BLOB_SENSITIVITY,
 )
 
 

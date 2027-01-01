@@ -12,6 +12,7 @@ from typing import Any
 from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
 from store.schema import artifact_source_blob_sql
+from store.sensitivity import Sensitivity, private_view
 
 
 _SCHEMA = """
@@ -201,6 +202,7 @@ def search_blobs(
     conn: sqlite3.Connection, *, query: str | None = None, project: str | None = None,
     kind: str | None = None, sensitivity: str | None = None, mime: str | None = None,
     metadata: dict | None = None, limit: int = 20, cursor: str | None = None, fuzzy: bool = False,
+    allow_private: bool = True,
 ) -> dict[str, Any]:
     """Discover registrations or rank matching head pages, with filter-bound pagination."""
     if query is not None and (
@@ -247,12 +249,12 @@ def search_blobs(
         args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
     order = "rd.document_id"
-    columns = "b.body_hash, rd.document_id, rd.title, r.kind"
+    columns = "b.body_hash, rd.document_id, rd.title, r.kind, b.sensitivity"
     if query is not None:
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
             return {"hits": [], "truncated": False}
         source = artifact_source_blob_sql("a.metadata")
-        columns = """b.body_hash, d.document_id, d.title, r.kind, v.version_id, s.heading, a.kind AS derived_kind,
+        columns = """b.body_hash, d.document_id, d.title, r.kind, b.sensitivity, v.version_id, s.heading, a.kind AS derived_kind,
                      CASE WHEN json_valid(a.metadata) THEN
                          CASE WHEN json_type(a.metadata, '$.page') = 'integer' THEN json_extract(a.metadata, '$.page') END
                      END AS derived_page"""
@@ -279,7 +281,7 @@ def search_blobs(
     truncated = False
     rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
                        snippet=query is not None, plan=plan, blob_hits=query is not None)
-    for (digest, doc, title, blob_kind, *match), description in rows:
+    for (digest, doc, title, blob_kind, effective, *match), description in rows:
         if len(hits) == limit:
             truncated = True
             break
@@ -302,6 +304,9 @@ def search_blobs(
                 hit["registrations"] = counts[digest]
             if snippet:
                 hit["snippet"] = snippet
+        if not allow_private and effective == "private":
+            hit = private_view(hit, keep=("blob_id", "document_id", "version_id", "page", "kind", "derived_kind"),
+                               hide=("title", "snippet") if query is not None else ("title",))
         hits.append(hit)
     result = {"hits": hits, "truncated": truncated}
     if result["truncated"]:
@@ -331,7 +336,8 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
 
 
 def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
-           document_id: str | None = None, limit: int = 10, budget: int = 4000, fuzzy: bool = False) -> dict[str, Any]:
+           document_id: str | None = None, limit: int = 10, budget: int = 4000, fuzzy: bool = False,
+           allow_private: bool = True) -> dict[str, Any]:
     if budget < 1:
         raise budget_error()
     if not query.strip() or len(query) > 1024 or "\x00" in query:
@@ -348,6 +354,14 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
         hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan)
     result: dict[str, Any] = {"hits": hits[:limit], "truncated": len(hits) > limit}
     kept = result["hits"]
+    if not allow_private:
+        policy = Sensitivity(conn)
+        for index, hit in enumerate(kept):
+            ref = hit["handle"]
+            if policy.private(document_id=ref["document_id"], version_id=ref["version_id"]):
+                kept[index] = private_view({
+                    "handle": {**ref, "heading_path": None},
+                }, keep=("handle",), hide=("title", "snippet"))
     if wire_size(result) <= budget:
         return result
     if not kept:
@@ -355,7 +369,7 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
     # Keep ranked handles before optional labels/previews. Measure list
     # entries individually so large ranks don't repeatedly serialize pages.
     required = ("handle", "match", "matched_terms") if plan else ("handle",)
-    bare_hits = [{key: hit[key] for key in required} for hit in kept]
+    bare_hits = [hit if "redacted" in hit else {key: hit[key] for key in required} for hit in kept]
     entries = [wire_size(hit) + (2 if index else 0) for index, hit in enumerate(bare_hits)]
     size = wire_size({"hits": [], "truncated": result["truncated"]}) + sum(entries)
     if size > budget:
@@ -370,6 +384,8 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
             raise budget_error()
     result["hits"] = bare_hits
     for bare, hit in zip(bare_hits, kept, strict=False):
+        if "redacted" in hit:
+            continue
         for key in ("snippet", "title"):
             if key in hit:
                 extra = wire_size({key: hit[key]})

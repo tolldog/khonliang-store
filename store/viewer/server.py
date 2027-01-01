@@ -167,6 +167,13 @@ _SERVER: Optional[ViewerServer] = None
 _BLOB_SERVER: ViewerServer | None = None
 _BlobProvider = Callable[[str], tuple[Path, str, str] | None]
 _BLOB_PROVIDER: tuple[_BlobProvider, _BlobProvider] | None = None
+_ARTIFACTS_ARE_PUBLIC: Callable[[list[str]], bool] | None = None
+
+
+def set_artifact_visibility(check: Callable[[list[str]], bool]) -> None:
+    """Check current Store policy before serving prefetched tabs to a remote peer."""
+    global _ARTIFACTS_ARE_PUBLIC
+    _ARTIFACTS_ARE_PUBLIC = check
 
 
 def set_blob_provider(fn: _BlobProvider, *, for_remote: _BlobProvider | None = None) -> None:
@@ -458,6 +465,12 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 self._send(404, "text/plain; charset=utf-8", b"unknown session")
                 return
             session, tabs = snap
+            if not ip_address(self.client_address[0]).is_loopback:
+                if (any(tab.metadata.get("sensitivity") == "private" for tab in tabs)
+                        or (_ARTIFACTS_ARE_PUBLIC is not None
+                            and not _ARTIFACTS_ARE_PUBLIC([tab.artifact.id for tab in tabs]))):
+                    self._send(403, "text/plain; charset=utf-8", b"private artifacts require loopback")
+                    return
             rendered: dict[str, str] = {}
             for tab in tabs:
                 rendered[tab.tab_id] = render(
