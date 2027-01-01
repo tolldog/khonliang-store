@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from store.docs.retrieve import budget_error, wire_size
 from store.docs.storage import _write
 from store.review import ocr
+from store.sensitivity import PRIVATE, Sensitivity, private_view
 from store.review.items import ACTIONS, BANDS, OCR_OWNER, OCR_PREFIX, OPEN, Invalid, Stale, band, check_edit, dump, identifier, validate
 
 _ITEM = """SELECT i.*, EXISTS(SELECT 1 FROM review_verdicts v JOIN review_delivery d USING(seq)
@@ -17,25 +18,39 @@ _ITEM = """SELECT i.*, EXISTS(SELECT 1 FROM review_verdicts v JOIN review_delive
            FROM review_items i"""
 _NEWER_DELIVERED = """SELECT 1 FROM review_verdicts later JOIN review_delivery sent USING(seq)
                       WHERE later.item_id = v.item_id AND later.seq > v.seq AND sent.delivered_at IS NOT NULL"""
-_VERDICT = f"""SELECT v.*, i.owner_agent, d.attempted, d.next_attempt, d.delivered_at, d.last_error, d.error_message,
+_VERDICT = f"""SELECT v.*, i.owner_agent, i.payload_json, d.attempted, d.next_attempt, d.delivered_at, d.last_error, d.error_message,
                      d.last_error = 'permanent' AND NOT EXISTS ({_NEWER_DELIVERED}) AS retryable
               FROM review_verdicts v JOIN review_items i USING(item_id) JOIN review_delivery d USING(seq)"""
 PAGE_SIZE = 50
 
 
 def _item(row):
-    return {**json.loads(row["payload_json"]), "status": row["status"], "version": row["version"],
+    return {"sensitivity": "private", **json.loads(row["payload_json"]), "status": row["status"], "version": row["version"],
             "delivery_pending": bool(row["delivery_pending"])}
 
 
 def _verdict(row):
     previous = json.loads(row["previous_json"])
+    previous.pop("sensitivity", None)
+    previous.pop("sources", None)
     return {
         "verdict_id": row["verdict_id"], "item_id": row["item_id"], "owner_agent": row["owner_agent"],
         "action": row["action"], "edited_fields": json.loads(row["edited_json"]), "note": row["note"],
         "reviewer": row["reviewer"], "decided_at": row["decided_at"],
         "expected_status": previous["status"], "expected_version": previous["version"], "previous": previous,
     }
+
+
+def _private_item(policy, item):
+    return item.get("sensitivity", "private") == "private" or any(
+        policy.private(blob_id=source) if source.startswith("blob_") else policy.private(artifact_id=source)
+        for source in item.get("sources", ()) if not source.startswith(("https://", "http://"))
+    )
+
+
+def _redact_item(item):
+    return private_view(item, keep=("item_id", "owner_agent", "kind", "confidence", "status", "version"),
+                        hide=("title", "summary", "fields"))
 
 
 class Ledger:
@@ -47,7 +62,7 @@ class Ledger:
     def _read_item(conn, item_id):
         return conn.execute(f"{_ITEM} WHERE i.item_id = ?", (item_id,)).fetchone()
 
-    def publish(self, items):
+    def publish(self, items, *, allow_private=True):
         if not isinstance(items, list) or not 1 <= len(items) <= 100:
             raise Invalid("items must be a list of between 1 and 100 review items")
         parsed = [validate(item) for item in items]
@@ -70,8 +85,12 @@ class Ledger:
                         raise Invalid("Existing item owner and kind cannot change")
                     version, status = row["version"], row["status"]
                     if expected_version is not None and expected_version != version:
-                        raise Stale(_item(row))
-                    if encoded != row["payload_json"] or (expected_version is not None and status != item["status"]):
+                        current = _item(row)
+                        if not allow_private and _private_item(Sensitivity(conn), current):
+                            current = _redact_item(current)
+                        raise Stale(current)
+                    previous = {"sensitivity": "private", **json.loads(row["payload_json"])}
+                    if item != previous or (expected_version is not None and status != item["status"]):
                         version, status = version + 1, item["status"]
                         conn.execute("""UPDATE review_items SET confidence = ?, status = ?, version = ?, payload_json = ?
                                         WHERE item_id = ?""", (item["confidence"], status, version, encoded, item_id))
@@ -91,7 +110,7 @@ class Ledger:
         return None
 
     def queue(self, *, owner_agent="", kind="", band_name="", status="", offset=0, include_text=False, after="",
-              byte_limit=None):
+              byte_limit=None, allow_private=True):
         if band_name and band_name not in BANDS:
             raise Invalid("Unknown confidence band")
         if type(offset) is not int or offset < 0:
@@ -123,12 +142,18 @@ class Ledger:
             result = {"items": selected, "counts": counts, "next_offset": None}
             size = wire_size(result) if byte_limit is not None else 0
             end = offset
+            policy = Sensitivity(conn)
             for item in matched[offset:offset + PAGE_SIZE]:
-                if item["owner_agent"] == OCR_OWNER:
+                hidden = _private_item(policy, item)
+                if hidden and not allow_private:
+                    item = _redact_item(item)
+                elif item["owner_agent"] == OCR_OWNER:
                     if include_text and not item["fields"]:
                         item = self._get(conn, item["item_id"])
                     elif not include_text and item["fields"]:
                         item["fields"].pop("text", None)
+                if hidden and allow_private:
+                    item["sensitivity"] = "private"
                 if byte_limit is not None:
                     size += wire_size(item) + (2 if selected else 0)
                     cursor_size = len(str(end + 1)) - 4 if end + 1 < len(matched) else 0
@@ -174,7 +199,8 @@ class Ledger:
                     item_id, OCR_OWNER, item["kind"], item["confidence"], item["status"], item["version"], dump(item),
                 ))
             now = self.clock()
-            previous = {name: item[name] for name in ("status", "version", "confidence", "fields")}
+            previous = {name: item[name] for name in ("status", "version", "confidence", "fields",
+                                                      "sensitivity", "sources")}
             seq = conn.execute(
                 """INSERT INTO review_verdicts(verdict_id, item_id, reviewer, kind, band, action, decided_at,
                                                previous_json, edited_json, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -188,19 +214,42 @@ class Ledger:
                          (ACTIONS[action], item_id))
             return _verdict(conn.execute(f"{_VERDICT} WHERE seq = ?", (seq,)).fetchone())
 
-    def history(self, *, item_id="", reviewer="", offset=0):
+    def history(self, *, item_id="", reviewer="", offset=0, allow_private=True, byte_limit=None):
+        if type(offset) is not int or offset < 0:
+            raise Invalid("offset must be a nonnegative integer")
         with self.connection() as conn:
             rows = conn.execute(
                 f"""{_VERDICT} WHERE (? = '' OR v.item_id = ?) AND (? = '' OR v.reviewer = ?)
                     ORDER BY v.seq DESC LIMIT ? OFFSET ?""", (item_id, item_id, reviewer, reviewer, PAGE_SIZE + 1, offset),
-            ).fetchall()
-        return {"verdicts": [{**_verdict(r), "attempted": r["attempted"], "delivered_at": r["delivered_at"],
-                              "next_attempt": r["next_attempt"], "last_error": r["last_error"],
-                              "error_message": r["error_message"], "retryable": bool(r["retryable"]), "delivery_status": (
-                                  "delivered" if r["delivered_at"] is not None else
-                                  {"stale": "stale", "permanent": "failed"}.get(r["last_error"], "pending")
-                              )} for r in rows[:PAGE_SIZE]],
-                "next_offset": offset + PAGE_SIZE if len(rows) > PAGE_SIZE else None}
+            )
+            policy = Sensitivity(conn)
+            verdicts = []
+            result = {"verdicts": verdicts, "next_offset": None}
+            size = wire_size(result) if byte_limit is not None else 0
+            for index, row in enumerate(rows):
+                if index == PAGE_SIZE:
+                    result["next_offset"] = offset + index
+                    break
+                verdict = {**_verdict(row), "attempted": row["attempted"], "delivered_at": row["delivered_at"],
+                           "next_attempt": row["next_attempt"], "last_error": row["last_error"],
+                           "error_message": row["error_message"], "retryable": bool(row["retryable"]),
+                           "delivery_status": ("delivered" if row["delivered_at"] is not None else
+                                               {"stale": "stale", "permanent": "failed"}.get(row["last_error"], "pending"))}
+                hidden = (_private_item(policy, json.loads(row["previous_json"]))
+                          or _private_item(policy, json.loads(row["payload_json"])))
+                verdict.update(kind=row["kind"], sensitivity="private" if hidden else "public")
+                if hidden and not allow_private:
+                    verdict.update(PRIVATE, edited_fields=None, note=None, error_message=None)
+                    verdict["previous"]["fields"] = None
+                if byte_limit is not None:
+                    size += wire_size(verdict) + (2 if verdicts else 0)
+                    if size + max(0, len(str(offset + index + 1)) - 4) > byte_limit:
+                        if not verdicts:
+                            raise budget_error()
+                        result["next_offset"] = offset + index
+                        break
+                verdicts.append(verdict)
+        return result
 
     def calibration(self):
         # One judgment per reviewer of a proposal. Deferrals do not express agreement.

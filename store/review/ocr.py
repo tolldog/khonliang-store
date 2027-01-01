@@ -52,7 +52,7 @@ def pages(conn, *, item_id=None, with_text=False):
             "confidence": min(1, max(0, confidence)) if confidence is not None else 0,
             "summary": meta.get("review_reason") or "OCR marked this page for review.",
             "fields": {"text": read_body(conn, body_hash).decode("utf-8")} if with_text else {},
-            "sources": [f"blob_{raw_hash[:24]}"], "actions": ["confirm", "edit", "reject"],
+            "sources": [f"blob_{raw_hash[:24]}"], "sensitivity": "public", "actions": ["confirm", "edit", "reject"],
             "field_schema": _SCHEMA,
             "ocr": {"page": int(heading[5:]), "low_confidence_words": meta.get("low_confidence_words", [])},
         }

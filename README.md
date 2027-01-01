@@ -101,7 +101,19 @@ to `private`. The summary distinguishes new bytes from new registrations
 of existing bytes and counts near-duplicate matches and errors. An import
 exits nonzero if any entries fail.
 
-The viewer serves private blobs and thumbnails only to loopback clients.
+Private blob text, titles, citations, and derived text are visible only to
+on-host agents and the local operator. Other callers receive null text fields
+and `redacted: "private"`; private file locations and thumbnails are denied.
+Private artifacts are redacted before raw grep runs. Content-filtered
+searches omit private matches completely for untrusted callers: this includes
+indexed text searches, blob and artifact metadata filters, distill field/value
+and range searches, and query-based distill batches. Unfiltered listings can
+still include private IDs with redaction markers.
+The loopback viewer can still show private content. Shared bytes and their
+extractions inherit the most restrictive registration's sensitivity.
+Use `blob_set_sensitivity(blob_id, sensitivity, reason, project?)` from a
+trusted origin to change every registration, or just those in one project.
+The Store records each change with its actor, origin, time and reason.
 Media decoding also has a per-image or rendered PDF page pixel limit
 (default: 50 million), tunable with `KHONLIANG_BLOB_MAX_PIXELS` on the store.
 
@@ -405,6 +417,7 @@ Call `store.review_publish(items: ReviewItem[])` (1–100 per atomic batch):
   "confidence": 0.42,
   "status": "pending",
   "summary": "Verify the name from the source.",
+  "sensitivity": "private",
   "fields": {"name": "A. Stone", "year": 1893},
   "sources": ["blob_0123456789abcdef01234567"],
   "actions": ["confirm", "reject", "edit", "defer"],
@@ -425,7 +438,11 @@ with an alphanumeric character. `store-ocr` and the `ocr_review_` prefix are res
 `fields` is a JSON object. `sources` lists blob IDs, artifact IDs, or HTTP(S)
 links (never fetched as review assets). `actions` is a unique subset of the
 four shown. Only `pending` and `deferred` items accept decisions. All shown
-fields except `field_schema` are required. `edit` requires a Draft 2020-12
+fields except `field_schema` and `sensitivity` are required. Sensitivity accepts
+`"public"` or `"private"` and defaults to `"private"`. An item is effectively
+private if either the item or any of its Store blob or artifact sources is
+private. Changing the declared sensitivity on republication advances the item
+version. `edit` requires a Draft 2020-12
 object `field_schema` with named `properties` for the editable fields only.
 Reference keywords, custom dialects, and regex keywords are not supported.
 The Store validates the proposed editable values merged with the submitted edit.
@@ -440,6 +457,11 @@ returns items, versions, band `counts`, and `next_offset`. Responses are capped 
 the Store response limit; use `next_offset` even when the page has fewer than 50
 items. OCR page text is omitted unless `include_text: true`. The default status
 filter is unset; `open` selects pending and needs-re-review items.
+`store.review_history(item_id?, reviewer?, offset?)` returns verdicts with their
+delivery status. Untrusted callers see private items' titles, summaries and
+fields as null in review listings, and notes, edited fields and previous
+fields as null in verdict history. The loopback viewer and owners receiving
+verdicts can still see the full values.
 
 ### Verdict delivery
 

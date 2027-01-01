@@ -12,6 +12,7 @@ from typing import Any
 from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
 from store.schema import artifact_source_blob_sql
+from store.sensitivity import private_source_sql, private_view
 
 
 _SCHEMA = """
@@ -201,6 +202,7 @@ def search_blobs(
     conn: sqlite3.Connection, *, query: str | None = None, project: str | None = None,
     kind: str | None = None, sensitivity: str | None = None, mime: str | None = None,
     metadata: dict | None = None, limit: int = 20, cursor: str | None = None, fuzzy: bool = False,
+    allow_private: bool = True,
 ) -> dict[str, Any]:
     """Discover registrations or rank matching head pages, with filter-bound pagination."""
     if query is not None and (
@@ -220,7 +222,13 @@ def search_blobs(
     metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(metadata_json) > 32768:
         raise DocumentResponseError("invalid", "metadata filter is too large")
-    scope = json.dumps([query, project, kind, sensitivity, mime, metadata_json, *([True] if plan else [])])
+    omit_private = not allow_private and (query is not None or bool(metadata))
+    scope_parts = [query, project, kind, sensitivity, mime, metadata_json]
+    if plan:
+        scope_parts.append(True)
+    if omit_private:
+        scope_parts.append("public-only")
+    scope = json.dumps(scope_parts)
     prefix = "blobs:" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ":"
     offset = 0
     if cursor is not None:
@@ -234,6 +242,8 @@ def search_blobs(
     joins = """blob_registrations r JOIN documents rd USING(document_id) JOIN blobs b USING(body_hash)"""
 
     clauses, args = [], []
+    if omit_private:
+        clauses.append("b.sensitivity = 'public'")
     for column, value in (("rd.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("rd.media_type", mime)):
         if value is not None:
             clauses.append(f"{column} = ?")
@@ -247,12 +257,12 @@ def search_blobs(
         args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
     order = "rd.document_id"
-    columns = "b.body_hash, rd.document_id, rd.title, r.kind"
+    columns = "b.body_hash, rd.document_id, rd.title, r.kind, b.sensitivity"
     if query is not None:
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
             return {"hits": [], "truncated": False}
         source = artifact_source_blob_sql("a.metadata")
-        columns = """b.body_hash, d.document_id, d.title, r.kind, v.version_id, s.heading, a.kind AS derived_kind,
+        columns = """b.body_hash, d.document_id, d.title, r.kind, b.sensitivity, v.version_id, s.heading, a.kind AS derived_kind,
                      CASE WHEN json_valid(a.metadata) THEN
                          CASE WHEN json_type(a.metadata, '$.page') = 'integer' THEN json_extract(a.metadata, '$.page') END
                      END AS derived_page"""
@@ -272,6 +282,9 @@ def search_blobs(
                                      AND (a.id IS NOT NULL OR r.document_id = d.document_id)
             JOIN documents rd ON rd.document_id = r.document_id"""
         clauses.extend(("sr.active = 1", "doc_fts MATCH ?", "(a.id IS NOT NULL OR v.raw_sha256 = b.body_hash)"))
+        if omit_private:
+            private = private_source_sql("'artifact'", "a.id")
+            clauses.append(f"(a.id IS NULL OR NOT {private})")
         args.append(plan.match if plan else query)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     hits = []
@@ -279,7 +292,7 @@ def search_blobs(
     truncated = False
     rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
                        snippet=query is not None, plan=plan, blob_hits=query is not None)
-    for (digest, doc, title, blob_kind, *match), description in rows:
+    for (digest, doc, title, blob_kind, effective, *match), description in rows:
         if len(hits) == limit:
             truncated = True
             break
@@ -302,6 +315,8 @@ def search_blobs(
                 hit["registrations"] = counts[digest]
             if snippet:
                 hit["snippet"] = snippet
+        if not allow_private and effective == "private":
+            hit = private_view(hit, keep=("blob_id", "document_id", "kind"), hide=("title",))
         hits.append(hit)
     result = {"hits": hits, "truncated": truncated}
     if result["truncated"]:
@@ -310,7 +325,12 @@ def search_blobs(
 
 
 def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
-                 document_id: str | None, limit: int, *, plan: FuzzyQuery | None) -> list[dict[str, Any]]:
+                 document_id: str | None, limit: int, *, plan: FuzzyQuery | None,
+                 allow_private: bool) -> list[dict[str, Any]]:
+    where = "WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)"
+    if not allow_private:
+        private = private_source_sql("'version'", "v.version_id")
+        where += f" AND NOT {private}"
     rows = _query_rows(
         conn, "d.document_id, v.version_id, s.ordinal, s.heading_path_json, s.body_hash, d.title",
         """doc_fts
@@ -318,7 +338,7 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
            JOIN doc_versions v ON v.version_id = r.version_id
            JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
            JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal""",
-        "WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)",
+        where,
         (plan.match if plan else query, project, document_id, document_id),
         "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal", limit, snippet=True, plan=plan,
     )
@@ -331,7 +351,8 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
 
 
 def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
-           document_id: str | None = None, limit: int = 10, budget: int = 4000, fuzzy: bool = False) -> dict[str, Any]:
+           document_id: str | None = None, limit: int = 10, budget: int = 4000, fuzzy: bool = False,
+           allow_private: bool = True) -> dict[str, Any]:
     if budget < 1:
         raise budget_error()
     if not query.strip() or len(query) > 1024 or "\x00" in query:
@@ -345,7 +366,7 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
         hits = []
     else:
-        hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan)
+        hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan, allow_private=allow_private)
     result: dict[str, Any] = {"hits": hits[:limit], "truncated": len(hits) > limit}
     kept = result["hits"]
     if wire_size(result) <= budget:

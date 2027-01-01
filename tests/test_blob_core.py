@@ -17,6 +17,7 @@ import pymupdf
 import pytest
 import pytest_asyncio
 from khonliang_bus import BaseAgent
+from khonliang_bus.context import _request_scope
 from khonliang_bus.testing import AgentTestHarness
 from PIL import Image
 
@@ -30,12 +31,21 @@ pytestmark = pytest.mark.asyncio
 REGISTRATION = {"project": "archive", "owner": "worker", "title": "Town minutes", "kind": "pdf"}
 
 
+class StoreHarness(AgentTestHarness):
+    async def call(self, operation, args=None, *, origin="agent", principal="fixture-agent"):
+        if origin is None:
+            return await super().call(operation, args)
+        message = {"operation": operation, "args": args, "origin": origin, "principal": principal}
+        with _request_scope(message, from_websocket=True):
+            return await self.agent._dispatch_request(message)
+
+
 @pytest_asyncio.fixture
 async def blob_agent(tmp_path):
     (tmp_path / "allowed").mkdir()
     config = tmp_path / "config.yaml"
     config.write_text("artifacts:\n  backend: composite\nblobs:\n  allowed_roots: [allowed]\n", encoding="utf-8")
-    harness = AgentTestHarness(StoreAgent, config_path=str(config))
+    harness = StoreHarness(StoreAgent, config_path=str(config))
     try:
         yield harness, tmp_path / "allowed", tmp_path / "store_artifacts.db"
     finally:

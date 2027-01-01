@@ -33,6 +33,8 @@ from urllib.parse import urljoin, urlsplit
 from PIL import Image
 
 from store.schema import artifact_source_blob_sql
+from store.artifacts import artifact_error
+from store.sensitivity import PRIVATE, private_view
 
 from . import DocumentConflict, DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from . import extractions, media, storage
@@ -288,13 +290,12 @@ def _register(conn, digest, mime, fields, now, *, deduplicate_unlocated: bool = 
         existing = None
     if existing is not None and existing[1] != digest:
         raise DocumentConflict("source locator is already registered to a different document body")
-    # A private registration permanently tightens the shared bytes' policy until GC.
-    conn.execute(
-        """UPDATE blobs SET orphaned_at = NULL, sensitivity = CASE WHEN ? = 'private' THEN 'private'
-           ELSE sensitivity END WHERE body_hash = ?""", (sensitivity, digest),
-    )
     if existing is not None:
         return existing[0], False
+    conn.execute(
+        """UPDATE blobs SET orphaned_at = NULL, sensitivity = CASE WHEN ? = 'private' THEN 'private'
+           ELSE coalesce(sensitivity, 'public') END WHERE body_hash = ?""", (sensitivity, digest),
+    )
     document_id, version_id = f"doc_{secrets.token_hex(12)}", f"ver_{secrets.token_hex(12)}"
     conn.execute(
         """INSERT INTO documents(document_id, project, owner, title, source_locator, media_type,
@@ -473,8 +474,14 @@ class BlobStore:
                                 if not Path(pack.path_or_uri).exists():
                                     restore_file_pack(pack, staged)
                                 storage.publish_pack(conn, pack, entries, now)
-                            conn.execute("UPDATE blobs SET media_json = ?, sensitivity = ? WHERE body_hash = ?",
-                                         (_json(info), sensitivity, digest))
+                            if conn.execute(
+                                """SELECT 1 FROM retired_blob_sensitivity
+                                   WHERE body_hash = ? AND sensitivity = 'private'""", (digest,),
+                            ).fetchone():
+                                fields = (*fields[:5], "private", *fields[6:])
+                            conn.execute("DELETE FROM retired_blob_sensitivity WHERE body_hash = ?", (digest,))
+                            conn.execute("UPDATE blobs SET media_json = ?, sensitivity = NULL WHERE body_hash = ?",
+                                         (_json(info), digest))
                             conn.executemany("INSERT INTO blob_page_hashes(body_hash, page, dhash) VALUES (?, ?, ?)",
                                              ((digest, page, dhash) for page, dhash in enumerate(hashes, 1)))
                         else:
@@ -515,8 +522,48 @@ class BlobStore:
             )
             return {"blob_id": blob_id, "document_id": document_id, "registration_created": created}
 
-    def metadata(self, conn, *, blob_id):
+    def set_sensitivity(self, conn, *, blob_id, sensitivity, reason, project=None, principal, origin):
+        if _str(sensitivity, "sensitivity") not in _SENSITIVITIES:
+            raise DocumentInvalid("sensitivity must be public or private")
+        _str(reason, "reason")
+        if not reason.strip():
+            raise DocumentInvalid("reason must not be blank")
+        if project is not None:
+            _str(project, "project")
+        with storage._write(conn):
+            digest, *_ = _lookup(conn, blob_id)
+            now = time.time()
+            rows = conn.execute(
+                """INSERT INTO blob_sensitivity_ledger
+                   (blob_id, document_id, project, principal, origin, changed_at, old_sensitivity, new_sensitivity, reason)
+                   SELECT ?, r.document_id, d.project, ?, ?, ?, r.sensitivity, ?, ?
+                   FROM blob_registrations r JOIN documents d USING(document_id)
+                   WHERE r.body_hash = ? AND (? IS NULL OR d.project = ?)""",
+                (blob_id, principal, origin, now, sensitivity, reason, digest, project, project),
+            ).rowcount
+            if not rows:
+                raise DocumentNotFound("no registrations for blob in scope")
+            conn.execute(
+                """UPDATE blob_registrations SET sensitivity = ? WHERE body_hash = ?
+                   AND (? IS NULL OR document_id IN (SELECT document_id FROM documents WHERE project = ?))""",
+                (sensitivity, digest, project, project),
+            )
+            effective = self._refresh_sensitivity(conn, digest)
+        return {"blob_id": blob_id, "sensitivity": effective, "registrations": rows}
+
+    @staticmethod
+    def _refresh_sensitivity(conn, digest):
+        row = conn.execute(
+            """UPDATE blobs SET sensitivity = CASE WHEN EXISTS (
+                SELECT 1 FROM blob_registrations WHERE body_hash = ? AND sensitivity = 'private'
+            ) THEN 'private' ELSE 'public' END WHERE body_hash = ? RETURNING sensitivity""",
+            (digest, digest),
+        ).fetchone()
+        return row[0]
+
+    def metadata(self, conn, *, blob_id, allow_private=True):
         digest, size, info, sensitivity = _lookup(conn, blob_id)
+        hidden = not allow_private and sensitivity == "private"
         info = json.loads(info)
         registrations = []
         remaining = RESPONSE_LIMIT
@@ -525,8 +572,13 @@ class BlobStore:
                FROM blob_registrations JOIN documents USING(document_id)
                WHERE body_hash = ? ORDER BY documents.rowid""", (digest,),
         ):
-            item = {"document_id": doc, "project": project, "owner": owner, "title": title, "kind": kind,
-                    "source": json.loads(source), "metadata": json.loads(extra), "created_at": created_at}
+            item = {"document_id": doc, "project": project, "kind": kind}
+            if hidden:
+                item = private_view(item, keep=("document_id", "project", "kind"),
+                                    hide=("title", "owner", "source", "metadata"))
+            else:
+                item.update(owner=owner, title=title, source=json.loads(source), metadata=json.loads(extra),
+                            created_at=created_at)
             remaining -= wire_size(item)
             if remaining < 0:
                 raise budget_error()
@@ -548,6 +600,9 @@ class BlobStore:
         ):
             item = {"document_id": doc, "version_id": ver, "extractor": extractor, "extractor_version": revision,
                     "model": model, "created_at": when, "pages": count, "needs_review_pages": reviews}
+            if hidden:
+                item = private_view(item, keep=("document_id", "version_id", "pages"),
+                                    hide=("extractor", "extractor_version", "model"))
             remaining -= wire_size(item)
             if remaining < 0:
                 raise budget_error()
@@ -567,13 +622,17 @@ class BlobStore:
         ):
             item = {"document_id": doc, "project": project, "version_id": version, "artifact_id": artifact,
                     "kind": kind, "model": model, "created_at": created_at}
+            if hidden:
+                item = private_view(item, keep=("document_id", "version_id", "artifact_id", "kind", "project"),
+                                    hide=("model",))
             remaining -= wire_size(item)
             if remaining < 0:
                 raise budget_error()
             derived.append(item)
         return _bounded({"blob_id": blob_id, "sha256": digest, "size": size, "mime": info["mime"],
                          "page_count": info["page_count"], "width": info["width"], "height": info["height"],
-                         "exif": info["exif"], "pdf_info": info["pdf_info"], "sensitivity": sensitivity,
+                         "exif": None if hidden else info["exif"], "pdf_info": None if hidden else info["pdf_info"],
+                         "sensitivity": sensitivity, **(PRIVATE if hidden else {}),
                          "registrations": registrations, "extractions": extractions, "derived": derived,
                          "page_hashes_count": conn.execute("SELECT count(*) FROM blob_page_hashes WHERE body_hash = ?",
                                                            (digest,)).fetchone()[0]})
@@ -662,19 +721,26 @@ class BlobStore:
         check_access(sensitivity)
         return path, size, digest, mime, sensitivity
 
-    def locate(self, connection, *, blob_id=None, document_id=None, version_id=None):
+    def locate(self, connection, *, blob_id=None, document_id=None, version_id=None, allow_private=True):
         if document_id is not None or version_id is not None:
             with connection() as conn:
                 document_id, digest, *_ = self._target(conn, blob_id, document_id, version_id)
             blob_id = _blob_id(digest)
-        path, size, digest, mime, _ = self.materialize(connection, blob_id)
-        return {"blob_id": blob_id, "path": str(path), "size": size, "sha256": digest, "mime": mime,
-                **({"document_id": document_id} if document_id is not None else {})}
+        ids = {"blob_id": blob_id, **({"document_id": document_id} if document_id is not None else {})}
+        try:
+            path, size, digest, mime, sensitivity = self.materialize(connection, blob_id, allow_private=allow_private)
+        except PermissionError:
+            return {**ids, **PRIVATE, **artifact_error("forbidden", "private blob"), "path": None, "url": None}
+        return {**ids, "path": str(path), "size": size, "sha256": digest, "mime": mime, "sensitivity": sensitivity}
 
-    def thumbnail(self, connection, *, blob_id, page=1, max_px=512):
+    def thumbnail(self, connection, *, blob_id, page=1, max_px=512, allow_private=True):
         page = _int(page, "page", 1)
         max_px = min(_int(max_px, "max_px", 1), 1024)
-        path, *_ = self.materialize(connection, blob_id)
+        try:
+            path, *_ = self.materialize(connection, blob_id, allow_private=allow_private)
+        except PermissionError:
+            return {"blob_id": blob_id, "page": page, "content_b64": None, **PRIVATE,
+                    **artifact_error("forbidden", "private blob")}
         try:
             jpeg = media.render_page(path, page, max_px)
         except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
@@ -685,13 +751,17 @@ class BlobStore:
         return _bounded({"mime": "image/jpeg", "content_b64": base64.b64encode(jpeg).decode("ascii"),
                          "width": width, "height": height, "page": page})
 
-    def unlink(self, conn, *, document_id):
+    def unlink(self, conn, *, document_id, allow_private=True):
         document_id = _str(document_id, "document_id", 128)
         with storage._write(conn):
-            row = conn.execute("SELECT body_hash FROM blob_registrations WHERE document_id = ?", (document_id,)).fetchone()
+            row = conn.execute(
+                "SELECT body_hash, sensitivity FROM blob_registrations WHERE document_id = ?", (document_id,),
+            ).fetchone()
             if row is None:
                 raise DocumentNotFound("blob registration not found")
-            digest = row[0]
+            digest, sensitivity = row
+            if not allow_private and sensitivity == "private":
+                return artifact_error("forbidden", "private registration")
             if conn.execute(
                 "SELECT 1 FROM doc_version_holds JOIN doc_versions USING(version_id) WHERE document_id = ?",
                 (document_id,),
@@ -719,6 +789,8 @@ class BlobStore:
             remaining = conn.execute("SELECT count(*) FROM blob_registrations WHERE body_hash = ?", (digest,)).fetchone()[0]
             if not remaining:
                 conn.execute("UPDATE blobs SET orphaned_at = ? WHERE body_hash = ?", (orphaned_at, digest))
+            else:
+                self._refresh_sensitivity(conn, digest)
             return {"blob_id": _blob_id(digest), "document_id": document_id, "refcount": remaining}
 
     def gc(self, conn, *, dry_run=True, grace_seconds=604800):
@@ -772,6 +844,10 @@ class BlobStore:
                 with self._cache_lock:
                     self._verified.pop(cache, None)
                 conn.execute("DELETE FROM blob_page_hashes WHERE body_hash = ?", (digest,))
+                conn.execute(
+                    """INSERT OR REPLACE INTO retired_blob_sensitivity
+                       SELECT body_hash, sensitivity FROM blobs WHERE body_hash = ?""", (digest,),
+                )
                 conn.execute("UPDATE blobs SET media_json = NULL, sensitivity = NULL WHERE body_hash = ?", (digest,))
             removed = {key: path for key, path in packs.items() if self._retire_pack(conn, key, cutoff)}
             if sections:
@@ -959,10 +1035,11 @@ class BlobStore:
             return result
 
     def extraction(self, conn, *, extractor, extractor_version, pages=None, blob_id=None, document_id=None,
-                   version_id=None, include_review_corrections=True):
+                   version_id=None, include_review_corrections=True, allow_private=True):
         _str(extractor, "extractor", 128)
         _str(extractor_version, "extractor_version", 128)
         doc, digest, _, locator, count = self._target(conn, blob_id, document_id, version_id)
+        hidden = not allow_private and _lookup(conn, _blob_id(digest))[3] == "private"
         wanted = None
         if pages is not None:
             if not isinstance(pages, list) or not pages:
@@ -982,9 +1059,12 @@ class BlobStore:
             number = int(heading[5:])
             if wanted is not None and number not in wanted:
                 continue
-            if size > remaining:
-                raise budget_error()
-            item = {"page_no": number, "text": storage.read_body(conn, digest).decode("utf-8"), **json.loads(metadata)}
+            if hidden:
+                item = {"page_no": number, "text": None, **PRIVATE}
+            else:
+                if size > remaining:
+                    raise budget_error()
+                item = {"page_no": number, "text": storage.read_body(conn, digest).decode("utf-8"), **json.loads(metadata)}
             remaining -= wire_size(item)
             if remaining < 0:
                 raise budget_error()
@@ -1002,4 +1082,5 @@ class BlobStore:
                 if item["page_no"] in applied:
                     item["review_correction"] = applied[item["page_no"]]
         return _bounded({"document_id": doc, "version_id": version, "created": False, "created_at": created_at,
-                         "model": selected.model, "sections": sections, "pages": records})
+                         "model": None if hidden else selected.model, "sections": sections, "pages": records,
+                         **(PRIVATE if hidden else {})})

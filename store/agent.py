@@ -49,11 +49,13 @@ import sqlite3
 import sys
 import time
 from contextlib import contextmanager, suppress
+from contextvars import Context
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import yaml
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint, handler
+from khonliang_bus.context import current_request, origin_is_trusted
 
 from store.artifacts import (
     ArtifactBackend, BusBackedArtifactStore, artifact_error,
@@ -67,13 +69,14 @@ from store.docs.retrieve import DocumentResponseError, budget_error, error_respo
 from store.docs.search import index_version, search, search_blobs
 from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
+from store.sensitivity import PRIVATE, Sensitivity, artifact_is_private, private_artifact, private_view
 from store.review.delivery import Delivery
 from store.review.items import Stale
 from store.review.ledger import Ledger
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 from store.viewer.review_site import ReviewSite
-from store.viewer.server import ViewerServer, blob_url, set_blob_provider
-from store.viewer.state import SessionRegistry
+from store.viewer.server import ViewerServer, blob_url, set_artifact_visibility, set_blob_provider
+from store.viewer.state import SessionRegistry, Tab
 
 logger = logging.getLogger(__name__)
 
@@ -238,6 +241,9 @@ def _blob_skills() -> list[Skill]:
         ("blob_put", "Register an image or PDF from exactly one allowed path, HTTP(S) URL or base64 body.",
          {**registration, "path": string, "url": string, "content_b64": string}),
         ("blob_metadata", "Read blob media information, registrations and current extraction summaries.", identifier),
+        ("blob_set_sensitivity", "Set blob registrations' sensitivity and record the reason (trusted origins only).",
+         {**identifier, "sensitivity": {**required_string, "enum": ["public", "private"]},
+          "reason": required_string, "project": string}),
         ("blob_locate", "Materialize a verified local blob file by blob_id or document_id; optionally pin version_id.",
          {**selector, "version_id": string}),
         ("blob_thumbnail", "Render one image or PDF page as a bounded JPEG.",
@@ -379,6 +385,7 @@ class StoreAgent(BaseAgent):
             logger.warning("invalid Store blob config in %s: %s", self.config_path, exc)
             blob_config = BlobConfig()
         self._blobs = BlobStore(blob_config)
+        set_artifact_visibility(self._viewer_artifacts_are_public)
         set_blob_provider(self._provide_blob, for_remote=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
@@ -418,7 +425,7 @@ class StoreAgent(BaseAgent):
             return
         self._distill_wake.set()
         if self._distill_task is None or self._distill_task.done():
-            self._distill_task = asyncio.create_task(self._distill_worker(local, self._distill_config))
+            self._distill_task = asyncio.create_task(self._distill_worker(local, self._distill_config), context=Context())
 
     async def _distill_worker(self, local: LocalArtifactStore, config: DistillConfig) -> None:
         while not self._distill_stopping:
@@ -527,6 +534,9 @@ class StoreAgent(BaseAgent):
                   {"owner_agent": {"type": "string"}, "kind": {"type": "string"}, "band": {"type": "string"},
                    "status": {"type": "string"}, "offset": {"type": "integer", "default": 0},
                    "include_text": {"type": "boolean", "default": False, "description": "Include OCR page text."}}),
+            Skill("review_history", "Read recorded review verdicts and delivery status.",
+                  {"item_id": {"type": "string"}, "reviewer": {"type": "string"},
+                   "offset": {"type": "integer", "default": 0}}),
             Skill("review_open", "Open the loopback-only reviewer queue for the configured reviewer.", {}),
             Skill(
                 "artifact_list",
@@ -875,7 +885,7 @@ class StoreAgent(BaseAgent):
         local = self._local_authority()
         if local is not None and self._review_task is None:
             delivery = Delivery(Ledger(lambda: self._blob_connection(local)), self.request)
-            self._review_task = asyncio.create_task(delivery.run())
+            self._review_task = asyncio.create_task(delivery.run(), context=Context())
             self._review_delivery = delivery
         return self._review_delivery
 
@@ -899,7 +909,7 @@ class StoreAgent(BaseAgent):
         def publish():
             ledger = Ledger(lambda: self._blob_connection(local))
             try:
-                return {"items": ledger.publish(args.get("items"))}
+                return {"items": ledger.publish(args.get("items"), allow_private=origin_is_trusted())}
             except Stale as exc:
                 return {**artifact_error("stale", str(exc)), "current": exc.current}
 
@@ -916,7 +926,23 @@ class StoreAgent(BaseAgent):
             filters = {key: _optional_string(args, key) or "" for key in ("owner_agent", "kind", "status")}
             return ledger.queue(**filters, band_name=_optional_string(args, "band") or "",
                                 offset=_int_arg(args, "offset", 0),
-                                include_text=args.get("include_text", False), byte_limit=RESPONSE_LIMIT)
+                                include_text=args.get("include_text", False), byte_limit=RESPONSE_LIMIT,
+                                allow_private=origin_is_trusted())
+
+        return await local._run_authority(read)
+
+    @handler("review_history")
+    async def handle_review_history(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return artifact_error("unavailable", "review requires a local Store backend")
+
+        def read():
+            ledger = Ledger(lambda: self._blob_connection(local))
+            return ledger.history(item_id=_optional_string(args, "item_id") or "",
+                                  reviewer=_optional_string(args, "reviewer") or "",
+                                  offset=_int_arg(args, "offset", 0),
+                                  allow_private=origin_is_trusted(), byte_limit=RESPONSE_LIMIT)
 
         return await local._run_authority(read)
 
@@ -950,6 +976,34 @@ class StoreAgent(BaseAgent):
         return {"url": f"{self._review_server.base_url}/review"}
 
     # -- artifact read skills ---------------------------------------------
+    async def _with_sensitivity(self, result, redact):
+        if origin_is_trusted():
+            return result
+        local = self._local_authority()
+        if local is None:
+            return redact(result, None)
+
+        def run():
+            with self._blob_connection(local) as conn:
+                return redact(result, Sensitivity(conn))
+
+        return await local._run_authority(run)
+
+    async def _artifact_read(self, operation, artifact_id, **args):
+        result = await operation(artifact_id, **args)
+        if "error" in result:
+            return skill_artifact_result(result)
+
+        def redact(result, policy):
+            meta = result.get("artifact", result)
+            if not artifact_is_private(meta, policy):
+                return result
+            if "artifact" not in result:
+                return private_artifact(meta)
+            return {"artifact": private_artifact(meta), "text": None, **PRIVATE}
+
+        return await self._with_sensitivity(result, redact)
+
 
     @handler("artifact_list")
     async def handle_artifact_list(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -959,6 +1013,7 @@ class StoreAgent(BaseAgent):
             since = parse_timestamp(args.get("since"))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+        omit_private = bool(metadata_filter) and not origin_is_trusted()
         items = await self._backend.list(
             session_id=str(args.get("session_id") or ""),
             kind=str(args.get("kind") or ""),
@@ -966,6 +1021,7 @@ class StoreAgent(BaseAgent):
             limit=limit,
             metadata=metadata_filter,
             since=since,
+            **({"allow_private": False} if omit_private else {}),
         )
         # Pass error envelopes through verbatim — wrapping them as
         # {"artifacts": {"error": ...}} would let a callsite that
@@ -973,14 +1029,24 @@ class StoreAgent(BaseAgent):
         # an "outage" envelope as a (corrupted) artifact list.
         if isinstance(items, dict) and "error" in items:
             return skill_artifact_result(items)
-        return {"artifacts": items}
+        def redact(result, policy):
+            visible = []
+            for item in result["artifacts"]:
+                if artifact_is_private(item, policy):
+                    if not omit_private:
+                        visible.append(private_artifact(item))
+                else:
+                    visible.append(item)
+            return {"artifacts": visible}
+
+        return await self._with_sensitivity({"artifacts": items}, redact)
 
     @handler("artifact_metadata")
     async def handle_artifact_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
         artifact_id = _required_id(args)
         if not artifact_id:
             return artifact_error("invalid", "id is required")
-        return skill_artifact_result(await self._backend.metadata(artifact_id))
+        return await self._artifact_read(self._backend.metadata, artifact_id)
 
     @handler("artifact_get")
     async def handle_artifact_get(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -992,9 +1058,7 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        return skill_artifact_result(await self._backend.get(
-            artifact_id, offset=offset, max_chars=max_chars,
-        ))
+        return await self._artifact_read(self._backend.get, artifact_id, offset=offset, max_chars=max_chars)
 
     @handler("artifact_head")
     async def handle_artifact_head(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1006,9 +1070,7 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        return skill_artifact_result(await self._backend.head(
-            artifact_id, lines=lines, max_chars=max_chars,
-        ))
+        return await self._artifact_read(self._backend.head, artifact_id, lines=lines, max_chars=max_chars)
 
     @handler("artifact_tail")
     async def handle_artifact_tail(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1020,9 +1082,7 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        return skill_artifact_result(await self._backend.tail(
-            artifact_id, lines=lines, max_chars=max_chars,
-        ))
+        return await self._artifact_read(self._backend.tail, artifact_id, lines=lines, max_chars=max_chars)
 
     @handler("artifact_grep")
     async def handle_artifact_grep(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1040,13 +1100,27 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        return skill_artifact_result(await self._backend.grep(
-            artifact_id,
+        if not origin_is_trusted():
+            metadata = await self._backend.metadata(artifact_id)
+            if "error" in metadata:
+                return skill_artifact_result(metadata)
+
+            def redact(result, policy):
+                artifact = result.get("artifact", result)
+                if artifact_is_private(artifact, policy):
+                    return {"artifact": private_artifact(artifact), "text": None, **PRIVATE}
+                return {}
+
+            gated = await self._with_sensitivity(metadata, redact)
+            if gated:
+                return gated
+        return await self._artifact_read(
+            self._backend.grep, artifact_id,
             pattern=pattern,
             context_lines=context_lines,
             max_matches=max_matches,
             max_chars=max_chars,
-        ))
+        )
 
     @handler("artifact_excerpt")
     async def handle_artifact_excerpt(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1061,9 +1135,8 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
-        return skill_artifact_result(await self._backend.excerpt(
-            artifact_id, start_line=start, end_line=end, max_chars=max_chars,
-        ))
+        return await self._artifact_read(self._backend.excerpt, artifact_id, start_line=start, end_line=end,
+                                         max_chars=max_chars)
 
     async def _document_read(self, args: dict[str, Any], *, indexed_search: bool) -> dict[str, Any]:
         budget = 4000
@@ -1093,10 +1166,12 @@ class StoreAgent(BaseAgent):
                 with local._lock:
                     conn = local._connect()
                     try:
+                        allow_private = origin_is_trusted()
                         if indexed_search:
-                            return search(conn, query, limit=limit, budget=budget, fuzzy=fuzzy, **identifiers)
+                            return search(conn, query, limit=limit, budget=budget, fuzzy=fuzzy,
+                                          allow_private=allow_private, **identifiers)
                         return retrieve(
-                            conn, mode=mode, budget=budget,
+                            conn, mode=mode, budget=budget, allow_private=allow_private,
                             path=args.get("path"), anchor=args.get("anchor"), **identifiers,
                         )
                     except (DocumentResponseError, storage.DocumentError) as exc:
@@ -1154,13 +1229,23 @@ class StoreAgent(BaseAgent):
     async def handle_blob_put(self, args: dict[str, Any]) -> dict[str, Any]:
         return await self._blob_call(self._blobs.put, args, manages_connection=True)
 
+    @handler("blob_set_sensitivity")
+    async def handle_blob_set_sensitivity(self, args: dict[str, Any]) -> dict[str, Any]:
+        request = current_request()
+        if request is None or not origin_is_trusted(request.origin):
+            return artifact_error("forbidden", "changing blob sensitivity requires a trusted origin")
+        return await self._blob_call(self._blobs.set_sensitivity, {
+            **args, "principal": request.principal, "origin": request.origin,
+        })
+
     @handler("blob_metadata")
     async def handle_blob_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.metadata, args)
+        return await self._blob_call(self._blobs.metadata, {**args, "allow_private": origin_is_trusted()})
 
     @handler("blob_locate")
     async def handle_blob_locate(self, args: dict[str, Any]) -> dict[str, Any]:
-        result = await self._blob_call(self._blobs.locate, args, manages_connection=True)
+        result = await self._blob_call(self._blobs.locate, {**args, "allow_private": origin_is_trusted()},
+                                       manages_connection=True)
         if "error" not in result:
             try:
                 result["url"] = await asyncio.to_thread(blob_url, result["blob_id"])
@@ -1170,11 +1255,12 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_thumbnail")
     async def handle_blob_thumbnail(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.thumbnail, args, manages_connection=True)
+        return await self._blob_call(self._blobs.thumbnail, {**args, "allow_private": origin_is_trusted()},
+                                      manages_connection=True)
 
     @handler("blob_search")
     async def handle_blob_search(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(search_blobs, args)
+        return await self._blob_call(search_blobs, {**args, "allow_private": origin_is_trusted()})
 
     @handler("blob_link")
     async def handle_blob_link(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1182,7 +1268,7 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_unlink")
     async def handle_blob_unlink(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.unlink, args)
+        return await self._blob_call(self._blobs.unlink, {**args, "allow_private": origin_is_trusted()})
 
     @handler("blob_gc")
     async def handle_blob_gc(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1194,7 +1280,7 @@ class StoreAgent(BaseAgent):
 
     @handler("doc_extraction_get")
     async def handle_doc_extraction_get(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.extraction, args)
+        return await self._blob_call(self._blobs.extraction, {**args, "allow_private": origin_is_trusted()})
 
     # -- artifact write skill ---------------------------------------------
 
@@ -1369,11 +1455,11 @@ class StoreAgent(BaseAgent):
             if profile not in (None, "brief"):
                 if self._distill_config is None:
                     return artifact_error("invalid", self._distill_config_error)
-                return await local.distill_typed(self._distill_config, args)
+                return await self._distill_response(await local.distill_typed(self._distill_config, args))
             aid = _required_string(args, "id")
             if any(args.get(key) is not None for key in ("document_id", "blob_id", "version_id", "page", "pages", "model")):
                 return artifact_error("invalid", "document, blob, page and model selectors require a typed profile")
-            return await local.distill(aid, **_distill_args(args, 4000))
+            return await self._distill_response(await local.distill(aid, **_distill_args(args, 4000)))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
@@ -1384,7 +1470,7 @@ class StoreAgent(BaseAgent):
             return _authority_unavailable()
         if self._distill_config is None:
             return artifact_error("invalid", self._distill_config_error)
-        job = await local.distill_job_create(self._distill_config, args)
+        job = await local.distill_job_create(self._distill_config, args, allow_private=origin_is_trusted())
         if "error" not in job:
             self._kick_distill_worker()
         return job
@@ -1395,7 +1481,7 @@ class StoreAgent(BaseAgent):
         if local is None:
             return _authority_unavailable()
         try:
-            return await local.distill_job_status(_required_string(args, "job_id"))
+            return await local.distill_job_status(_required_string(args, "job_id"), allow_private=origin_is_trusted())
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
@@ -1404,7 +1490,7 @@ class StoreAgent(BaseAgent):
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
-        return await local.distill_search(args)
+        return await local.distill_search(args, allow_private=origin_is_trusted())
 
     @handler("artifact_distill_many")
     async def handle_artifact_distill_many(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1415,9 +1501,26 @@ class StoreAgent(BaseAgent):
         if not isinstance(ids, list) or not ids or any(not isinstance(aid, str) or not aid for aid in ids):
             return artifact_error("invalid", "ids must be a nonempty array of artifact IDs")
         try:
-            return await local.distill_many(ids, **_distill_args(args, 8000))
+            return await self._distill_response(await local.distill_many(ids, **_distill_args(args, 8000)))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+
+    async def _distill_response(self, result):
+        if "error" in result:
+            return result
+
+        def redact(result, policy):
+            if "distilled_artifact" in result:
+                meta = result["distilled_artifact"]
+                if policy.private(artifact_id=meta["id"]):
+                    return {**private_view(result, keep=("source_artifact", "source_artifacts"), hide=("digest",)),
+                            "distilled_artifact": private_artifact(meta)}
+            elif policy.private(artifact_id=result.get("artifact_id")):
+                return private_view(result, keep=("artifact_id", "cached"),
+                                    hide=("digest", "record", "classification", "dropped_fields"))
+            return result
+
+        return await self._with_sensitivity(result, redact)
 
     @handler("store_maintenance")
     async def handle_store_maintenance(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1670,6 +1773,20 @@ class StoreAgent(BaseAgent):
             return {"error": f"viewer display failed: {exc}"}
         return result
 
+    def _viewer_artifacts_are_public(self, tabs: tuple[Tab, ...]) -> bool:
+        def public(policy=None):
+            return not any(artifact_is_private({"id": tab.artifact.id, "metadata": tab.metadata}, policy)
+                           for tab in tabs)
+
+        local = self._local_authority()
+        if local is None:
+            return public()
+        try:
+            with self._blob_connection(local) as conn:
+                return public(Sensitivity(conn))
+        except sqlite3.Error:
+            return False
+
     async def _fetch_for_viewer(
         self, artifact_id: str
     ) -> Tuple[str, bytes, dict[str, Any]]:
@@ -1705,6 +1822,11 @@ class StoreAgent(BaseAgent):
             else bytes(body_text)
         )
         meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
+        artifact = payload.get("artifact")
+        artifact_metadata = artifact.get("metadata") if isinstance(artifact, dict) else None
+        if isinstance(artifact_metadata, dict):
+            meta = {**meta, **{key: artifact_metadata[key] for key in ("sensitivity", "source_blob")
+                              if key in artifact_metadata}}
         content_type = (
             meta.get("content_type")
             or payload.get("content_type")

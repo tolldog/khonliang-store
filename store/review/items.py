@@ -83,7 +83,7 @@ def validate(item):
         raise Invalid("Each review item must be an object")
     fields = ("item_id", "owner_agent", "kind", "title", "confidence", "status", "summary", "fields", "sources",
               "actions", "created_at")
-    if set(fields) - item.keys() or item.keys() - {*fields, "field_schema", "expected_version"}:
+    if set(fields) - item.keys() or item.keys() - {*fields, "field_schema", "expected_version", "sensitivity"}:
         raise Invalid("Review item is missing required fields or contains unknown fields")
     for key in ("item_id", "owner_agent", "kind", "status"):
         identifier(item[key], key)
@@ -108,7 +108,11 @@ def validate(item):
     if (not isinstance(actions, list) or any(not isinstance(a, str) or a not in ACTIONS for a in actions)
             or len(set(actions)) != len(actions)):
         raise Invalid("actions must be a unique subset of confirm, reject, edit, defer")
+    sensitivity = item.get("sensitivity", "private")
+    if sensitivity not in ("public", "private"):
+        raise Invalid("sensitivity must be public or private")
     payload = {k: v for k, v in item.items() if k != "expected_version"}
+    payload["sensitivity"] = sensitivity
     encoded = dump(payload)
     if len(encoded.encode("utf-8")) > 256_000:
         raise Invalid("Review item exceeds 256 KB")

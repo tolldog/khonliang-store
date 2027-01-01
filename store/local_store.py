@@ -40,6 +40,7 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult, artifact_error
+from store.sensitivity import Sensitivity, artifact_is_private, private_source_sql
 from store.distill import catalog as distill_catalog, runner as distill_runner
 from store.distill.client import DistillConfig, DistillError
 from store.docs import DocumentError
@@ -650,14 +651,15 @@ class LocalArtifactStore(ArtifactBackend):
     async def distill_typed(self, config: DistillConfig, args: dict[str, Any], *, queue="default") -> dict[str, Any]:
         return await self._run_authority(distill_runner.run, self, config, args, queue)
 
-    async def distill_search(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._run_authority(self._distill_read, distill_catalog.search, args)
+    async def distill_search(self, args: dict[str, Any], *, allow_private: bool = True) -> dict[str, Any]:
+        return await self._run_authority(self._distill_read, distill_catalog.search, args, allow_private)
 
-    async def distill_job_create(self, config: DistillConfig, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._run_authority(distill_runner.create_job, self, config, args)
+    async def distill_job_create(self, config: DistillConfig, args: dict[str, Any], *,
+                                 allow_private: bool = True) -> dict[str, Any]:
+        return await self._run_authority(distill_runner.create_job, self, config, args, allow_private)
 
-    async def distill_job_status(self, job_id: str) -> dict[str, Any]:
-        return await self._run_authority(self._distill_read, distill_catalog.job_status, job_id)
+    async def distill_job_status(self, job_id: str, *, allow_private: bool = True) -> dict[str, Any]:
+        return await self._run_authority(self._distill_read, distill_catalog.job_status, job_id, allow_private)
 
     async def distill_job_next(self) -> dict[str, Any]:
         return await self._run_authority(self._distill_write, distill_catalog.next_item)
@@ -750,10 +752,11 @@ class LocalArtifactStore(ArtifactBackend):
         limit: int = 20,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
+        allow_private: bool = True,
     ) -> ListResult:
         try:
             return await asyncio.to_thread(
-                self._sync_list, session_id, kind, producer, limit, metadata, since
+                self._sync_list, session_id, kind, producer, limit, metadata, since, allow_private
             )
         except sqlite3.Error as exc:
             return self._store_error_envelope("list", exc)
@@ -770,10 +773,20 @@ class LocalArtifactStore(ArtifactBackend):
             # than letting OverflowError escape.
             return {"error": "metadata integer value out of range"}
 
+    async def _filter_public_artifacts(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        def read():
+            with self._lock:
+                policy = Sensitivity(self._connect())
+                return {"artifacts": [item for item in items
+                                      if isinstance(item, dict) and not artifact_is_private(item, policy)]}
+
+        return await self._run_authority(read)
+
     def _sync_list(
         self, session_id: str, kind: str, producer: str, limit: int,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
+        allow_private: bool = True,
     ) -> list[dict[str, Any]]:
         # Clamp to ``[0, MAX_LIST_LIMIT]`` rather than
         # ``[1, MAX_LIST_LIMIT]``: a caller asking for ``limit=0``
@@ -785,6 +798,9 @@ class LocalArtifactStore(ArtifactBackend):
         if clamped == 0:
             return []
         clauses, params = [], []
+        if not allow_private:
+            private = private_source_sql("'artifact'", "artifacts.id")
+            clauses.append(f"NOT {private}")
         if session_id:
             clauses.append("session_id = ?")
             params.append(session_id)

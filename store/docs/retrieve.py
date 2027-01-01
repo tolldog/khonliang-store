@@ -7,6 +7,7 @@ import sqlite3
 from typing import Any
 
 from store.artifacts import artifact_error
+from store.sensitivity import PRIVATE, Sensitivity, private_view
 
 
 class DocumentResponseError(ValueError):
@@ -111,12 +112,12 @@ def _version(conn: sqlite3.Connection, project: str, document_id: str | None,
 
 
 def _outline(document_id: str, version_id: str, tree_hash: str, rows: list[dict],
-             start: int, budget: int) -> dict[str, Any]:
+             start: int, budget: int, *, hidden: bool) -> dict[str, Any]:
     if start and start >= len(rows):
         raise DocumentResponseError("invalid", "outline cursor is out of range")
     sections: list[dict] = []
     result = {"document_id": document_id, "version_id": version_id, "tree_hash": tree_hash,
-              "sections": sections, "cursor": None}
+              "sections": sections, "cursor": None, **(PRIVATE if hidden else {})}
     size = wire_size(result)
     for index in range(start, len(rows)):
         row = rows[index]
@@ -124,6 +125,10 @@ def _outline(document_id: str, version_id: str, tree_hash: str, rows: list[dict]
         section.update((key, row[key]) for key in (
             "parent_ordinal", "level", "heading", "subtree_hash", "body_bytes", "subtree_bytes",
         ))
+        if hidden:
+            section = private_view(section, keep=("document_id", "version_id", "ordinal", "parent_ordinal", "level",
+                                                  "body_hash", "subtree_hash"),
+                                   hide=("heading", "heading_path"))
         entry = wire_size(section) + (2 if sections else 0)
         cursor = f"outline:{version_id}:0:{index + 1}" if index + 1 < len(rows) else None
         if size + entry + wire_size(cursor) - 4 > budget:
@@ -204,7 +209,7 @@ def _cite(section_handle: dict, data: bytes, anchor: Any, locator: str | None,
 def retrieve(conn: sqlite3.Connection, *, mode: str, project: str | None, budget: int,
              document_id: str | None = None, version_id: str | None = None,
              path: Any = None, body_hash: str | None = None, anchor: Any = None,
-             cursor: str | None = None) -> dict[str, Any]:
+             cursor: str | None = None, allow_private: bool = True) -> dict[str, Any]:
     from store.docs import storage
 
     if budget < 1:
@@ -221,9 +226,17 @@ def retrieve(conn: sqlite3.Connection, *, mode: str, project: str | None, budget
         raise DocumentResponseError("invalid", "citations require a pinned version_id")
     project = project_scope(conn, project, document_id=document_id, version_id=version_id)
     document_id, version_id, tree_hash, locator = _version(conn, project, document_id, version_id)
+    hidden = not allow_private and Sensitivity(conn).private(document_id=document_id, version_id=version_id)
+    if hidden and mode != "outline":
+        fields = ("body",) if mode == "section" else ("exact", "source_locator", "context_before", "context_after")
+        result = {"handle": {"document_id": document_id, "version_id": version_id, "heading_path": None},
+                  **dict.fromkeys(fields), **PRIVATE}
+        if wire_size(result) > budget:
+            raise budget_error()
+        return result
     rows = storage.manifest(conn, version_id)
     if mode == "outline":
-        return _outline(document_id, version_id, tree_hash, rows, start, budget)
+        return _outline(document_id, version_id, tree_hash, rows, start, budget, hidden=hidden)
     if path is not None:
         path = _path(path)
     if path is None and body_hash is None and ordinal is None:
