@@ -130,8 +130,10 @@ they target the intended raw bytes. Pinned page sections can be quoted with
 
 `blob_link` adds a registration for existing bytes. `blob_unlink` refuses held
 registrations; after the last unlink, `blob_gc` reports or collects blobs past
-the grace period (dry run by default). Collection never rewrites an immutable
-pack containing a retained body.
+the grace period (dry run by default). Unreferenced OCR text follows the same
+grace period and appears separately as `section_candidates` and
+`section_deleted`. Collection never rewrites an immutable pack containing a
+retained body.
 
 ## Phase status
 

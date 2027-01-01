@@ -16,10 +16,13 @@ import os
 import re
 import secrets
 import socket
+import sqlite3
 import stat
 import tempfile
+import threading
 import time
-from contextlib import ExitStack, contextmanager
+from collections import OrderedDict
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -28,6 +31,7 @@ from PIL import Image
 
 from . import DocumentConflict, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from . import media, storage
+from .packs import prepare_file_pack, restore_file_pack
 from .retrieve import budget_error, wire_size
 from .search import deactivate_version, index_version, init_search
 
@@ -166,7 +170,7 @@ def _open_url(url: str):
     raise DocumentInvalid("too many url redirects")
 
 
-def _stage(config: BlobConfig, destination: Path, path, url, content_b64) -> tuple[str, int, str | None]:
+def _stage(config: BlobConfig, destination: Path, path, url, content_b64):
     if sum(value is not None for value in (path, url, content_b64)) != 1:
         raise DocumentInvalid("provide exactly one of path, url, content_b64")
     cap, locator = config.max_bytes, None
@@ -213,7 +217,7 @@ def _stage(config: BlobConfig, destination: Path, path, url, content_b64) -> tup
                 digest.update(chunk)
         if url is not None and length is not None and size != int(length):
             raise DocumentInvalid("url response length does not match Content-Length")
-        return digest.hexdigest(), size, locator
+        return digest, size, locator
 
 
 def _registration(project, owner, title, kind, source, sensitivity, metadata, source_locator):
@@ -281,12 +285,27 @@ def _near_duplicates(conn, digest, hashes) -> list[dict]:
         return []
     from heapq import nsmallest
 
+    # At Hamming distance <= 6 at least one of four bands differs by
+    # no more than a single bit. Only score those indexed candidates.
+    numbers = {int(value, 16) for value in hashes}
+    params = []
+    for shift in (48, 32, 16, 0):
+        bands = {(value >> shift) & 0xffff for value in numbers}
+        neighbors = bands | {band ^ (1 << bit) for band in bands for bit in range(16)}
+        params.append(_json([f"{value:04x}" for value in neighbors]))
+    indexed = " UNION ".join(
+        f"""SELECT body_hash, page, dhash FROM blob_page_hashes
+            WHERE substr(dhash, {start}, 4) IN (SELECT value FROM json_each(?))"""
+        for start in (1, 5, 9, 13)
+    )
+
     def matches():
         for other, page, dhash in conn.execute(
-            """SELECT p.body_hash, p.page, p.dhash FROM blob_page_hashes p JOIN blobs b USING(body_hash)
-               WHERE p.body_hash <> ? AND b.orphaned_at IS NULL""", (digest,),
+            f"""SELECT p.body_hash, p.page, p.dhash FROM ({indexed}) p JOIN blobs b USING(body_hash)
+                WHERE p.body_hash <> ? AND b.orphaned_at IS NULL""", (*params, digest),
         ):
-            distance = min(media.hamming(candidate, dhash) for candidate in hashes)
+            value = int(dhash, 16)
+            distance = min((candidate ^ value).bit_count() for candidate in numbers)
             if distance <= 6:
                 yield distance, other, page
 
@@ -297,59 +316,84 @@ def _near_duplicates(conn, digest, hashes) -> list[dict]:
 class BlobStore:
     def __init__(self, config: BlobConfig):
         self.config = config
+        self._cache_lock = threading.Lock()
+        self._verified = OrderedDict()
+        try:
+            self._cache_gid = grp.getgrnam("khonliang").gr_gid
+        except KeyError:
+            self._cache_gid = os.getegid()
 
     def put(self, connection, *, project, owner, title, kind, path=None, url=None, content_b64=None,
             source=None, sensitivity="private", metadata=None, source_locator=None):
         fields = _registration(project, owner, title, kind, source, sensitivity, metadata, source_locator)
         with connection() as conn:
-            data_dir = storage._data_dir(conn, None)
-        with tempfile.TemporaryDirectory(dir=data_dir) as directory:
+            database = next((Path(path) for _, name, path in conn.execute("PRAGMA database_list")
+                             if name == "main" and path), None)
+        if database is None:
+            raise DocumentInvalid("binary blobs require a file-backed database")
+        with tempfile.TemporaryDirectory(dir=database.parent) as directory:
             staged = Path(directory) / "input"
             try:
-                digest, size, fallback = _stage(self.config, staged, path, url, content_b64)
+                hasher, size, fallback = _stage(self.config, staged, path, url, content_b64)
             except (OSError, http.client.HTTPException) as exc:
                 raise DocumentUnavailable("cannot read blob input") from exc
+            digest = hasher.hexdigest()
             if source_locator is None:
                 fields = (*fields[:-1], fallback)
             with connection() as conn:
-                probe = conn.execute("SELECT media_json FROM blobs WHERE body_hash = ?", (digest,)).fetchone()
-
-            def inspect():
-                try:
-                    return media.probe(staged), media.page_dhashes(staged)
-                except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
-                    raise DocumentInvalid("input could not be decoded as a supported image or PDF") from exc
-
-            inspected = inspect() if probe is None or probe[0] is None else None
-            now = time.time()
-            with connection() as conn, storage._write(conn):
                 stored = conn.execute("SELECT media_json FROM blobs WHERE body_hash = ?", (digest,)).fetchone()
-                bytes_stored = stored is None
-                if stored is None or stored[0] is None:
-                    # GC may have retired a previously inspected blob before the write.
-                    info, hashes = inspected if inspected is not None else inspect()
-                    if conn.execute(
-                        """SELECT 1 FROM blobs WHERE media_json IS NOT NULL AND substr(body_hash, 1, 24) = ?
-                           AND body_hash <> ?""", (digest[:24], digest),
-                    ).fetchone():
-                        raise DocumentConflict("blob ID collides with an existing blob")
-                    if bytes_stored:
-                        storage.store_pack_bodies(conn, None, {digest: staged}, now)
-                    conn.execute("UPDATE blobs SET media_json = ?, sensitivity = ? WHERE body_hash = ?",
-                                 (_json(info), sensitivity, digest))
-                    conn.executemany("INSERT INTO blob_page_hashes(body_hash, page, dhash) VALUES (?, ?, ?)",
-                                     ((digest, page, dhash) for page, dhash in enumerate(hashes, 1)))
-                else:
-                    info = json.loads(stored[0])
-                    hashes = [row[0] for row in conn.execute(
-                        "SELECT dhash FROM blob_page_hashes WHERE body_hash = ?", (digest,),
-                    )]
-                document_id, created = _register(conn, digest, info["mime"], fields, now)
-                return {"blob_id": _blob_id(digest), "document_id": document_id, "sha256": digest, "size": size,
-                        "mime": info["mime"], "page_count": info["page_count"],
-                        **{key: info[key] for key in ("width", "height") if info.get(key) is not None},
-                        "registration_created": created, "bytes_stored": bytes_stored,
-                        "near_duplicates": _near_duplicates(conn, digest, hashes)}
+            inspected = prepared = None
+            try:
+                while True:
+                    if (stored is None or stored[0] is None) and inspected is None:
+                        try:
+                            inspected = media.probe(staged), media.page_dhashes(staged)
+                        except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
+                            raise DocumentInvalid("input could not be decoded as a supported image or PDF") from exc
+                    if stored is None and prepared is None:
+                        prepared = prepare_file_pack(database.parent, staged, hasher, size)
+                    now = time.time()
+                    with connection() as conn, storage._write(conn):
+                        stored = conn.execute("SELECT media_json FROM blobs WHERE body_hash = ?", (digest,)).fetchone()
+                        if ((stored is None and prepared is None)
+                                or (stored is not None and stored[0] is None and inspected is None)):
+                            # GC changed the catalog; stage whatever is now missing outside the lock.
+                            continue
+                        bytes_stored = stored is None
+                        if bytes_stored or stored[0] is None:
+                            info, hashes = inspected
+                            if conn.execute(
+                                """SELECT 1 FROM blobs WHERE media_json IS NOT NULL AND substr(body_hash, 1, 24) = ?
+                                   AND body_hash <> ?""", (digest[:24], digest),
+                            ).fetchone():
+                                raise DocumentConflict("blob ID collides with an existing blob")
+                            if bytes_stored:
+                                pack, entries = prepared
+                                if not Path(pack.path_or_uri).exists():
+                                    restore_file_pack(pack, staged)
+                                storage.publish_pack(conn, pack, entries, now)
+                            conn.execute("UPDATE blobs SET media_json = ?, sensitivity = ? WHERE body_hash = ?",
+                                         (_json(info), sensitivity, digest))
+                            conn.executemany("INSERT INTO blob_page_hashes(body_hash, page, dhash) VALUES (?, ?, ?)",
+                                             ((digest, page, dhash) for page, dhash in enumerate(hashes, 1)))
+                        else:
+                            info = json.loads(stored[0])
+                            hashes = [row[0] for row in conn.execute(
+                                "SELECT dhash FROM blob_page_hashes WHERE body_hash = ?", (digest,),
+                            )]
+                        document_id, created = _register(conn, digest, info["mime"], fields, now)
+                        break
+            except DocumentConflict:
+                if prepared is not None:
+                    with connection() as conn, storage._write(conn):
+                        self._remove_uncataloged_pack(conn, prepared[0].key, prepared[0].path_or_uri)
+                raise
+        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+            near = _near_duplicates(reader, digest, hashes)
+        return {"blob_id": _blob_id(digest), "document_id": document_id, "sha256": digest, "size": size,
+                "mime": info["mime"], "page_count": info["page_count"],
+                **{key: info[key] for key in ("width", "height") if info.get(key) is not None},
+                "registration_created": created, "bytes_stored": bytes_stored, "near_duplicates": near}
 
     def link(self, conn, *, blob_id, project, owner, title, kind, source=None,
              sensitivity="private", metadata=None, source_locator=None):
@@ -410,58 +454,98 @@ class BlobStore:
         directory = self.config.cache_dir or storage._data_dir(conn, None) / "blob_cache"
         return directory / (digest + (suffix or ".bin"))
 
-    def materialize(self, conn, blob_id):
-        digest, size, info, sensitivity = _lookup(conn, blob_id)
-        mime = json.loads(info)["mime"]
-        path = self._cache_path(conn, digest, mime)
+    @staticmethod
+    def _fingerprint(state):
+        return (state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns,
+                state.st_mode, state.st_gid)
+
+    def _remember_cache(self, path, fingerprint):
+        with self._cache_lock:
+            self._verified[path] = fingerprint
+            self._verified.move_to_end(path)
+            if len(self._verified) > 1024:
+                self._verified.popitem(last=False)
+
+    def _cache_hit(self, path, digest, size):
         try:
-            gid = grp.getgrnam("khonliang").gr_gid
-        except KeyError:
-            gid = os.getegid()
+            state = path.lstat()
+        except FileNotFoundError:
+            return False
+        if (not stat.S_ISREG(state.st_mode) or state.st_size != size or state.st_gid != self._cache_gid
+                or stat.S_IMODE(state.st_mode) != 0o440):
+            return False
+        fingerprint = self._fingerprint(state)
+        with self._cache_lock:
+            if self._verified.get(path) == fingerprint:
+                self._verified.move_to_end(path)
+                return True
+        # Verify pre-existing files once per server process, outside the Store lock.
         try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as exc:
+            if exc.errno in {errno.ENOENT, errno.ELOOP}:
+                return False
+            raise
+        with os.fdopen(fd, "rb") as current:
+            if (self._fingerprint(os.fstat(fd)) != fingerprint
+                    or hashlib.file_digest(current, "sha256").hexdigest() != digest
+                    or self._fingerprint(os.fstat(fd)) != fingerprint):
+                return False
+        self._remember_cache(path, fingerprint)
+        return True
+
+    def materialize(self, connection, blob_id, *, allow_private=True):
+        def check_access(sensitivity):
+            if not allow_private and sensitivity != "public":
+                raise PermissionError("private blob")
+
+        with connection() as conn:
+            digest, size, info, sensitivity = _lookup(conn, blob_id)
+            check_access(sensitivity)
+            mime = json.loads(info)["mime"]
+            path = self._cache_path(conn, digest, mime)
+        try:
+            if self._cache_hit(path, digest, size):
+                return path, size, digest, mime, sensitivity
+            with connection() as conn:
+                span = storage.body_span(conn, digest)
             path.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
-            directory = path.parent.stat()
-            if directory.st_gid != gid:
-                os.chown(path.parent, -1, gid)
-            try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-            except OSError as exc:
-                if exc.errno not in {errno.ENOENT, errno.ELOOP}:
-                    raise
-            else:
-                with os.fdopen(fd, "rb") as current:
-                    state = os.fstat(fd)
-                    if (stat.S_ISREG(state.st_mode) and state.st_size == size and state.st_gid == gid
-                            and stat.S_IMODE(state.st_mode) == 0o440
-                            and hashlib.file_digest(current, "sha256").hexdigest() == digest):
-                        return path, size, digest, mime, sensitivity
+            if path.parent.stat().st_gid != self._cache_gid:
+                os.chown(path.parent, -1, self._cache_gid)
             with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
                 pending = Path(tmp.name)
                 try:
-                    storage.copy_body(conn, digest, tmp)
+                    storage.copy_body(span, digest, tmp)
                     tmp.flush()
-                    if os.fstat(tmp.fileno()).st_gid != gid:
-                        os.fchown(tmp.fileno(), -1, gid)
+                    if os.fstat(tmp.fileno()).st_gid != self._cache_gid:
+                        os.fchown(tmp.fileno(), -1, self._cache_gid)
                     os.fchmod(tmp.fileno(), 0o440)
-                    os.replace(pending, path)
+                    # Do not repopulate the cache if collection ran while copying.
+                    with connection() as conn:
+                        sensitivity = _lookup(conn, blob_id)[3]
+                        if allow_private or sensitivity == "public":
+                            os.replace(pending, path)
+                            self._remember_cache(path, self._fingerprint(os.fstat(tmp.fileno())))
                 finally:
                     pending.unlink(missing_ok=True)
         except OSError as exc:
             raise DocumentUnavailable("cannot materialize blob cache file") from exc
+        check_access(sensitivity)
         return path, size, digest, mime, sensitivity
 
-    def locate(self, conn, *, blob_id=None, document_id=None, version_id=None):
+    def locate(self, connection, *, blob_id=None, document_id=None, version_id=None):
         if document_id is not None or version_id is not None:
-            document_id, digest, *_ = self._target(conn, blob_id, document_id, version_id)
+            with connection() as conn:
+                document_id, digest, *_ = self._target(conn, blob_id, document_id, version_id)
             blob_id = _blob_id(digest)
-        path, size, digest, mime, _ = self.materialize(conn, blob_id)
+        path, size, digest, mime, _ = self.materialize(connection, blob_id)
         return {"blob_id": blob_id, "path": str(path), "size": size, "sha256": digest, "mime": mime,
                 **({"document_id": document_id} if document_id is not None else {})}
 
-    def thumbnail(self, conn, *, blob_id, page=1, max_px=512):
+    def thumbnail(self, connection, *, blob_id, page=1, max_px=512):
         page = _int(page, "page", 1)
         max_px = min(_int(max_px, "max_px", 1), 1024)
-        path, *_ = self.materialize(conn, blob_id)
+        path, *_ = self.materialize(connection, blob_id)
         try:
             jpeg = media.render_page(path, page, max_px)
         except (ValueError, OSError, RuntimeError, Image.DecompressionBombError) as exc:
@@ -487,6 +571,15 @@ class BlobStore:
             init_search(conn)
             versions = "SELECT version_id FROM doc_versions WHERE document_id = ?"
             head = storage.resolve_head(conn, document_id)
+            orphaned_at = time.time()
+            conn.execute(
+                f"""UPDATE blobs SET orphaned_at = ? WHERE media_json IS NULL AND body_hash IN (
+                        SELECT s.body_hash FROM doc_sections s WHERE s.version_id IN ({versions})
+                    ) AND NOT EXISTS (
+                        SELECT 1 FROM doc_sections s JOIN doc_versions v USING(version_id)
+                        WHERE s.body_hash = blobs.body_hash AND v.document_id <> ?)""",
+                (orphaned_at, document_id, document_id),
+            )
             deactivate_version(conn, head)
             conn.execute("UPDATE documents SET head_version_id = NULL WHERE document_id = ?", (document_id,))
             conn.execute(f"DELETE FROM doc_search_rows WHERE version_id IN ({versions})", (document_id,))
@@ -496,60 +589,86 @@ class BlobStore:
             conn.execute("DELETE FROM documents WHERE document_id = ?", (document_id,))
             remaining = conn.execute("SELECT count(*) FROM blob_registrations WHERE body_hash = ?", (digest,)).fetchone()[0]
             if not remaining:
-                conn.execute("UPDATE blobs SET orphaned_at = ? WHERE body_hash = ?", (time.time(), digest))
+                conn.execute("UPDATE blobs SET orphaned_at = ? WHERE body_hash = ?", (orphaned_at, digest))
             return {"blob_id": _blob_id(digest), "document_id": document_id, "refcount": remaining}
 
     def gc(self, conn, *, dry_run=True, grace_seconds=604800):
         if type(dry_run) is not bool:
             raise DocumentInvalid("dry_run must be a boolean")
-        grace_seconds = _int(grace_seconds, "grace_seconds", 0)
+        cutoff = time.time() - _int(grace_seconds, "grace_seconds", 0)
         with storage._write(conn):
             rows = conn.execute(
                 """SELECT body_hash, size, orphaned_at, json_extract(media_json, '$.mime') FROM blobs
-                   WHERE orphaned_at <= ? AND NOT EXISTS (
+                   WHERE media_json IS NOT NULL AND orphaned_at <= ? AND NOT EXISTS (
                        SELECT 1 FROM blob_registrations r WHERE r.body_hash = blobs.body_hash)
-                   ORDER BY orphaned_at, body_hash LIMIT 5001""", (time.time() - grace_seconds,),
+                   ORDER BY orphaned_at, body_hash LIMIT 4001""", (cutoff,),
             ).fetchall()
-            # Bound the transaction as well as its response. Repeat non-dry runs to drain a backlog.
+            # Report text members only from packs that can be swept in full.
+            # A ready but still-blocked member must not starve later packs.
+            section_rows = conn.execute(
+                """SELECT b.body_hash, b.size, b.orphaned_at, l.pack_key, p.path_or_uri
+                   FROM blobs b JOIN blob_locations l USING(body_hash) JOIN packs p USING(pack_key)
+                   WHERE b.media_json IS NULL AND b.orphaned_at <= ? AND l.tier = 'local'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM blob_locations member JOIN blobs mb USING(body_hash)
+                       WHERE member.pack_key = l.pack_key AND (
+                           mb.media_json IS NOT NULL OR mb.orphaned_at IS NULL OR mb.orphaned_at > ?
+                           OR EXISTS (SELECT 1 FROM doc_sections s WHERE s.body_hash = mb.body_hash)
+                           OR EXISTS (SELECT 1 FROM blob_locations other WHERE other.body_hash = mb.body_hash
+                                      AND other.pack_key <> l.pack_key)))
+                   ORDER BY l.pack_key, b.body_hash LIMIT 2001""", (cutoff, cutoff),
+            ).fetchall()
             items = [{"blob_id": _blob_id(digest), "size": size, "orphaned_at": orphaned}
-                     for digest, size, orphaned, _ in rows[:5000]]
-            result = _bounded({"candidates": items, "deleted": [] if dry_run else items, "dry_run": dry_run,
-                               **({"truncated": True} if len(rows) > len(items) else {})})
+                     for digest, size, orphaned, _ in rows[:4000]]
+            # Sweep whole packs even if the response only samples part of the last pack.
+            packs = {key: path for _, _, _, key, path in section_rows[:2000]}
+            sections = [{"body_hash": digest, "size": size, "orphaned_at": orphaned}
+                        for digest, size, orphaned, _, _ in section_rows[:2000]]
+            result = {"candidates": items, "deleted": [] if dry_run else items, "dry_run": dry_run}
+            if sections:
+                result.update(section_candidates=sections, section_deleted=[] if dry_run else sections)
+            if len(rows) > len(items) or len(section_rows) > len(sections):
+                result["truncated"] = True
+            _bounded(result)
             if dry_run:
                 return result
-            packs = {}
-            for digest, _, _, mime in rows[:5000]:
+            for digest, _, _, mime in rows[:4000]:
                 for key, path in conn.execute(
                     """SELECT p.pack_key, p.path_or_uri FROM blob_locations l JOIN packs p USING(pack_key)
                        WHERE l.body_hash = ? AND p.tier = 'local'""", (digest,),
                 ):
                     packs[key] = path
-                self._cache_path(conn, digest, mime).unlink(missing_ok=True)
+                cache = self._cache_path(conn, digest, mime)
+                cache.unlink(missing_ok=True)
+                with self._cache_lock:
+                    self._verified.pop(cache, None)
                 conn.execute("DELETE FROM blob_page_hashes WHERE body_hash = ?", (digest,))
-                conn.execute("UPDATE blobs SET media_json = NULL, sensitivity = NULL, orphaned_at = NULL WHERE body_hash = ?",
-                             (digest,))
-            removed = {}
-            for key, path in packs.items():
-                if self._retire_pack(conn, key):
-                    removed[key] = path
+                conn.execute("UPDATE blobs SET media_json = NULL, sensitivity = NULL WHERE body_hash = ?", (digest,))
+            removed = {key: path for key, path in packs.items() if self._retire_pack(conn, key, cutoff)}
+            if sections:
+                result["section_deleted"] = [item for item, row in zip(sections, section_rows) if row[3] in removed]
         # Only delete files after catalog commit. Recheck under the writer lock
         # because a deterministic pack key can be reused by a concurrent put.
         if removed:
             with storage._write(conn):
                 for key, path in removed.items():
-                    if not conn.execute("SELECT 1 FROM packs WHERE pack_key = ?", (key,)).fetchone():
-                        Path(path).unlink(missing_ok=True)
+                    self._remove_uncataloged_pack(conn, key, path)
         return result
 
     @staticmethod
-    def _retire_pack(conn, key):
-        # Packs are immutable. Never remove just a member's catalog row when
-        # any member is retained; the footer must remain rebuildable.
-        if conn.execute(
+    def _remove_uncataloged_pack(conn, key, path):
+        if not conn.execute("SELECT 1 FROM packs WHERE pack_key = ?", (key,)).fetchone():
+            Path(path).unlink(missing_ok=True)
+
+    @staticmethod
+    def _retire_pack(conn, key, cutoff):
+        # Keep the footer rebuildable: remove catalog members only with the
+        # whole pack, once all have aged past grace and none is a live root.
+        if storage.referenced_blobs(conn, pack_key=key) or conn.execute(
             """SELECT 1 FROM blob_locations l JOIN blobs b USING(body_hash) WHERE l.pack_key = ? AND (
-                   b.media_json IS NOT NULL OR EXISTS (SELECT 1 FROM doc_sections s WHERE s.body_hash = b.body_hash)
+                   b.media_json IS NOT NULL OR b.orphaned_at IS NULL OR b.orphaned_at > ?
                    OR EXISTS (SELECT 1 FROM blob_locations other WHERE other.body_hash = b.body_hash
-                              AND other.pack_key <> l.pack_key)) LIMIT 1""", (key,),
+                              AND other.pack_key <> l.pack_key)) LIMIT 1""", (key, cutoff),
         ).fetchone():
             return False
         hashes = conn.execute("SELECT body_hash FROM blob_locations WHERE pack_key = ?", (key,)).fetchall()

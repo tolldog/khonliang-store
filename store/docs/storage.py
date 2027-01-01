@@ -22,7 +22,7 @@ from . import (
     PackIntegrityError,
     TierUnavailable,
 )
-from .packs import pack_path, read_footer, write_pack
+from .packs import PackEntry, pack_path, read_footer, write_pack
 from .placement import LOCAL_TIER, Pack
 
 if TYPE_CHECKING:
@@ -280,6 +280,11 @@ def store_pack_bodies(
 ) -> None:
     """Install previously absent bodies and publish placement in the current transaction."""
     pack, entries = write_pack(_data_dir(conn, data_dir), bodies)
+    publish_pack(conn, pack, entries, now)
+
+
+def publish_pack(conn: sqlite3.Connection, pack: Pack, entries: list[PackEntry], now: float) -> None:
+    """Publish the catalog for an already installed immutable pack."""
     conn.execute(
         """INSERT INTO packs(pack_key, tier, path_or_uri, size, footer_offset, created_at)
            VALUES (?, 'local', ?, ?, ?, ?)""",
@@ -321,7 +326,7 @@ def _store_sections(conn: sqlite3.Connection, version_id: str, sections: tuple[M
     )
 
 
-def _body_span(conn: sqlite3.Connection, body_hash: str) -> tuple[Pack, int, int]:
+def body_span(conn: sqlite3.Connection, body_hash: str) -> tuple[Pack, int, int]:
     row = conn.execute(
         """SELECT b.size, b.codec, l.pack_key, l.offset, l.length, p.path_or_uri, p.size, p.footer_offset
            FROM blobs b LEFT JOIN blob_locations l ON b.body_hash = l.body_hash AND l.tier = 'local'
@@ -344,15 +349,15 @@ def _body_span(conn: sqlite3.Connection, body_hash: str) -> tuple[Pack, int, int
 
 def read_body(conn: sqlite3.Connection, body_hash: str) -> bytes:
     """Read and hash-check exactly one local body span, independently of its footer."""
-    data = LOCAL_TIER.read_range(*_body_span(conn, body_hash))
+    data = LOCAL_TIER.read_range(*body_span(conn, body_hash))
     if hashlib.sha256(data).hexdigest() != body_hash:
         raise PackIntegrityError(f"SHA-256 mismatch for body {body_hash}")
     return data
 
 
-def copy_body(conn: sqlite3.Connection, body_hash: str, destination: BinaryIO) -> None:
-    """Stream and verify one local body; caller publishes the destination only on success."""
-    pack, offset, remaining = _body_span(conn, body_hash)
+def copy_body(span: tuple[Pack, int, int], body_hash: str, destination: BinaryIO) -> None:
+    """Stream and verify a resolved local span without using the DB connection."""
+    pack, offset, remaining = span
     digest = hashlib.sha256()
     try:
         with open(pack.path_or_uri, "rb") as source:
@@ -422,7 +427,7 @@ def release_version(conn: sqlite3.Connection, version_id: str, holder: str) -> N
         conn.execute("DELETE FROM doc_version_holds WHERE version_id = ? AND holder = ?", (version_id, holder))
 
 
-def referenced_blobs(conn: sqlite3.Connection) -> set[str]:
+def referenced_blobs(conn: sqlite3.Connection, *, pack_key: str | None = None) -> set[str]:
     """Pack sweep roots: heads, pinned versions, and all other retained history.
 
     Before reclaiming a pack, lifecycle must recheck its members against these
@@ -431,6 +436,14 @@ def referenced_blobs(conn: sqlite3.Connection) -> set[str]:
     This helper does not decide version retirement or protect in-flight readers;
     callers must also honor the sweep grace period and drain pinned readers.
     """
+    if pack_key is not None:
+        return {row[0] for row in conn.execute(
+            """SELECT l.body_hash FROM blob_locations l WHERE l.pack_key = ? AND (
+                   EXISTS (SELECT 1 FROM doc_sections s JOIN doc_versions USING(version_id)
+                           WHERE s.body_hash = l.body_hash)
+                   OR EXISTS (SELECT 1 FROM blob_registrations r WHERE r.body_hash = l.body_hash))""",
+            (pack_key,),
+        )}
     return {row[0] for row in conn.execute(
         """SELECT body_hash FROM doc_sections JOIN doc_versions USING (version_id)
            UNION SELECT body_hash FROM blob_registrations""",

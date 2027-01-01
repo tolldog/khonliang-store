@@ -45,6 +45,7 @@ import logging
 import math
 import os
 import re
+import sqlite3
 import sys
 import time
 from contextlib import contextmanager
@@ -59,7 +60,7 @@ from store.artifacts import (
     operator_import_signature, parse_timestamp, skill_artifact_result,
 )
 from store.composite import CompositeArtifactBackend
-from store.docs import DocumentError, DocumentInvalid, DocumentNotFound
+from store.docs import DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from store.docs.blobs import BlobConfig, BlobStore
 from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
 from store.docs.search import index_version, search, search_blobs
@@ -352,7 +353,7 @@ class StoreAgent(BaseAgent):
             logger.warning("invalid Store blob config in %s: %s", self.config_path, exc)
             blob_config = BlobConfig()
         self._blobs = BlobStore(blob_config)
-        set_blob_provider(self._provide_blob)
+        set_blob_provider(self._provide_blob, for_remote=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).
@@ -912,32 +913,36 @@ class StoreAgent(BaseAgent):
         except ValueError as exc:
             return error_response("invalid", str(exc), budget)
 
-    def _provide_blob(self, blob_id: str) -> tuple[Path, str, str] | None:
+    @staticmethod
+    @contextmanager
+    def _blob_connection(local: LocalArtifactStore):
+        with local._lock:
+            yield local._connect()
+
+    def _provide_blob(self, blob_id: str, *, allow_private: bool = True) -> tuple[Path, str, str] | None:
         local = self._local_authority()
         if local is None:
             return None
-        with local._lock:
-            try:
-                path, _, _, mime, sensitivity = self._blobs.materialize(local._connect(), blob_id)
-            except (DocumentInvalid, DocumentNotFound):
-                return None
-            return path, mime, sensitivity
+        try:
+            path, _, _, mime, sensitivity = self._blobs.materialize(
+                lambda: self._blob_connection(local), blob_id, allow_private=allow_private,
+            )
+        except (DocumentInvalid, DocumentNotFound):
+            return None
+        except sqlite3.Error as exc:
+            raise DocumentUnavailable("cannot read blob catalog") from exc
+        return path, mime, sensitivity
 
-    async def _blob_call(self, operation, args: dict[str, Any], *, stage_input: bool = False) -> dict[str, Any]:
+    async def _blob_call(self, operation, args: dict[str, Any], *, manages_connection: bool = False) -> dict[str, Any]:
         local = self._local_authority()
         if local is None:
             return artifact_error("unavailable", "binary blobs require local Store")
 
-        @contextmanager
-        def connection():
-            with local._lock:
-                yield local._connect()
-
         def run() -> dict[str, Any]:
             try:
-                if stage_input:
-                    return operation(connection, **args)
-                with connection() as conn:
+                if manages_connection:
+                    return operation(lambda: self._blob_connection(local), **args)
+                with self._blob_connection(local) as conn:
                     return operation(conn, **args)
             except (DocumentError, DocumentResponseError) as exc:
                 raise _AuthorityError(exc.code, str(exc)) from exc
@@ -948,7 +953,7 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_put")
     async def handle_blob_put(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.put, args, stage_input=True)
+        return await self._blob_call(self._blobs.put, args, manages_connection=True)
 
     @handler("blob_metadata")
     async def handle_blob_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -956,7 +961,7 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_locate")
     async def handle_blob_locate(self, args: dict[str, Any]) -> dict[str, Any]:
-        result = await self._blob_call(self._blobs.locate, args)
+        result = await self._blob_call(self._blobs.locate, args, manages_connection=True)
         if "error" not in result:
             try:
                 result["url"] = await asyncio.to_thread(blob_url, result["blob_id"])
@@ -966,7 +971,7 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_thumbnail")
     async def handle_blob_thumbnail(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.thumbnail, args)
+        return await self._blob_call(self._blobs.thumbnail, args, manages_connection=True)
 
     @handler("blob_search")
     async def handle_blob_search(self, args: dict[str, Any]) -> dict[str, Any]:

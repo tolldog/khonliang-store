@@ -163,6 +163,10 @@ _BLOB_MEDIA = (
         page INTEGER NOT NULL CHECK(page > 0), dhash TEXT NOT NULL,
         PRIMARY KEY(body_hash, page)
     )""",
+    # Probe the exact and one-bit neighbors of each 16-bit band. A
+    # distance <= 6 necessarily differs by <= 1 bit in at least one band.
+    *(f"CREATE INDEX idx_blob_page_hash_band_{start} ON blob_page_hashes(substr(dhash, {start}, 4))"
+      for start in (1, 5, 9, 13)),
     "ALTER TABLE doc_versions ADD COLUMN extraction_model TEXT",
     "ALTER TABLE doc_versions ADD COLUMN extraction_selected_at REAL",
     """CREATE INDEX idx_doc_extraction_selected

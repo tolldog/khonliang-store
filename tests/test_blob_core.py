@@ -7,7 +7,9 @@ import stat
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
+from urllib.request import urlopen
 
 import pymupdf
 import pytest
@@ -16,7 +18,9 @@ from khonliang_bus.testing import AgentTestHarness
 from PIL import Image
 
 from store.agent import StoreAgent
+from store.docs import blobs as blob_storage
 from store.docs.storage import hold_version, release_version
+from store.viewer import server as viewer_server
 
 pytestmark = pytest.mark.asyncio
 
@@ -106,6 +110,21 @@ async def test_reencoded_jpeg_reports_a_near_duplicate(blob_agent):
                for hit in two["near_duplicates"])
 
 
+async def test_dhash_band_lookup_preserves_distance_six_boundary(blob_agent, monkeypatch):
+    harness, root, _ = blob_agent
+    digests = iter(["0000000000000000", "0003000300010001", "0003000300030001"])
+    monkeypatch.setattr(blob_storage.media, "page_dhashes", lambda path: [next(digests)])
+
+    async def put(number):
+        # Different page counts guarantee distinct raw blobs.
+        path = make_pdf(root / f"sample-{number}.pdf", number)
+        return await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+
+    one, two, three = await put(1), await put(2), await put(3)
+    assert two["near_duplicates"] == [{"blob_id": one["blob_id"], "page": 1, "distance": 6}]
+    assert three["near_duplicates"] == [{"blob_id": two["blob_id"], "page": 1, "distance": 1}]
+
+
 async def test_put_rejects_escaped_paths_and_oversized_inline_input(blob_agent):
     harness, root, _ = blob_agent
     outside = make_pdf(root.parent / "outside.pdf")
@@ -152,3 +171,78 @@ async def test_gc_requires_zero_registrations_and_grace_and_respects_holds(blob_
         assert swept["deleted"] == report["candidates"]
         assert not os.path.exists(pack) and not os.path.exists(located["path"])
         assert (await harness.call("blob_metadata", blob))["error"]["code"] == "not_found"
+
+
+async def test_binary_io_runs_outside_store_lock_and_warm_cache_is_not_rehashed(blob_agent, monkeypatch):
+    harness, root, db = blob_agent
+    path = make_pdf(root / "one.pdf")
+    local = harness.agent._local_authority()
+    prepare = blob_storage.prepare_file_pack
+    near = blob_storage._near_duplicates
+    copy = blob_storage.storage.copy_body
+    render = blob_storage.media.render_page
+
+    def unlocked_prepare(*args):
+        assert not local._lock._is_owned()
+        return prepare(*args)
+
+    def committed_near(reader, digest, hashes):
+        assert not local._lock._is_owned()
+        assert reader.execute("SELECT body_hash FROM blob_registrations").fetchone() == (digest,)
+        return near(reader, digest, hashes)
+
+    def unlocked_copy(*args):
+        assert not local._lock._is_owned()
+        return copy(*args)
+
+    def unlocked_render(*args):
+        assert not local._lock._is_owned()
+        return render(*args)
+
+    monkeypatch.setattr(blob_storage, "prepare_file_pack", unlocked_prepare)
+    monkeypatch.setattr(blob_storage, "_near_duplicates", committed_near)
+    monkeypatch.setattr(blob_storage.storage, "copy_body", unlocked_copy)
+    monkeypatch.setattr(blob_storage.media, "render_page", unlocked_render)
+    put = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    blob = {"blob_id": put["blob_id"]}
+    thumbnail = await harness.call("blob_thumbnail", blob)
+    assert thumbnail["mime"] == "image/jpeg"
+    with closing(sqlite3.connect(db)) as conn:
+        pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
+    assert stat.S_IMODE(Path(pack).stat().st_mode) == 0o600
+
+    def unexpected_rehash(*args):
+        pytest.fail("warm cache must not hash unchanged bytes")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(blob_storage.hashlib, "file_digest", unexpected_rehash)
+        located = await harness.call("blob_locate", blob)
+    assert Path(located["path"]).read_bytes() == path.read_bytes()
+
+
+async def test_private_viewer_request_rejects_before_cache_and_storage_errors_are_503(blob_agent, monkeypatch):
+    harness, root, db = blob_agent
+    path = make_pdf(root / "one.pdf")
+    put = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    url = viewer_server.blob_url(put["blob_id"])
+    http_server = viewer_server.ensure_server()._server
+    get_request = http_server.get_request
+
+    def remote_peer():
+        sock, (_, port) = get_request()
+        return sock, ("192.0.2.10", port)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(http_server, "get_request", remote_peer)
+        for route in (url, url + "/thumb"):
+            with pytest.raises(HTTPError) as blocked:
+                urlopen(route, timeout=2)
+            assert blocked.value.code == 403
+    assert not (db.parent / "blob_cache").exists()
+
+    with closing(sqlite3.connect(db)) as conn:
+        pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
+    Path(pack).unlink()
+    with pytest.raises(HTTPError) as unavailable:
+        urlopen(url, timeout=2)
+    assert unavailable.value.code == 503
