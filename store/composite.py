@@ -19,8 +19,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from store.artifacts import ArtifactBackend, ListResult, parse_timestamp
-from store.local_store import MAX_LIST_LIMIT
+from store.artifacts import ArtifactBackend, ListResult, apply_client_filters, parse_timestamp
+from store.local_store import MAX_LIST_LIMIT, LocalArtifactStore
+from store.sensitivity import artifact_is_private
 
 
 def _created_at_key(item: dict[str, Any]) -> float:
@@ -246,6 +247,7 @@ class CompositeArtifactBackend(ArtifactBackend):
         limit: int = 20,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
+        allow_private: bool = True,
     ) -> ListResult:
         """Union of local + fallback rows, deduplicated by id.
 
@@ -278,9 +280,10 @@ class CompositeArtifactBackend(ArtifactBackend):
         limit = max(0, min(int(limit), MAX_LIST_LIMIT))
         if limit == 0:
             return []
+        local_args = {} if allow_private else {"allow_private": False}
         local = await self._local.list(
             session_id=session_id, kind=kind, producer=producer, limit=limit,
-            metadata=metadata, since=since,
+            metadata=metadata, since=since, **local_args,
         )
         if isinstance(local, dict):
             return local
@@ -304,10 +307,10 @@ class CompositeArtifactBackend(ArtifactBackend):
         # fully-overlapping fallback page could leave the merged
         # list under-filled even when more unique rows exist
         # further down.
-        fallback_limit = min(MAX_LIST_LIMIT, limit + len(local))
+        fallback_limit = min(MAX_LIST_LIMIT, limit + len(local)) if allow_private else MAX_LIST_LIMIT
         fallback = await self._fallback.list(
             session_id=session_id, kind=kind, producer=producer, limit=fallback_limit,
-            metadata=metadata, since=since,
+            metadata=metadata if allow_private else None, since=since,
         )
         if isinstance(fallback, dict):
             # Fallback errored; surface what we got from local
@@ -325,6 +328,15 @@ class CompositeArtifactBackend(ArtifactBackend):
                 session_id, kind, producer, limit,
             )
             return local
+        if not allow_private:
+            if isinstance(self._local, LocalArtifactStore):
+                eligible = await self._local._filter_public_artifacts(fallback)
+                if "error" in eligible:
+                    return local
+                fallback = eligible["artifacts"]
+            else:
+                fallback = [item for item in fallback if isinstance(item, dict) and not artifact_is_private(item)]
+            fallback = apply_client_filters(fallback, metadata, None)
         seen_ids = {
             item.get("id")
             for item in local

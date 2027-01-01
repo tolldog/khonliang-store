@@ -6,6 +6,8 @@ from contextlib import closing
 import httpx
 import pytest
 
+from store.artifacts import BusBackedArtifactStore
+from store.composite import CompositeArtifactBackend
 from store.review.ledger import Ledger
 from store.viewer import server as viewer_server
 from tests.test_blob_core import REGISTRATION, blob_agent, make_pdf
@@ -20,7 +22,7 @@ TITLE = "Private envelope"
 async def register(harness, root):
     path = make_pdf(root / "secret.pdf")
     return await harness.call("blob_put", {
-        **REGISTRATION, "path": str(path), "title": TITLE, "source": {"citation": SECRET},
+        **REGISTRATION, "path": str(path), "title": TITLE, "source": {"citation": SECRET}, "metadata": {"facet": SECRET},
     })
 
 
@@ -44,7 +46,7 @@ async def test_private_blob_artifact_and_extraction_reads(blob_agent, origin):
     })
     art = await harness.call("artifact_create", {
         "kind": "photo_description", "title": TITLE, "content": f"# {TITLE}\n\n{SECRET}",
-        "metadata": {"source_blob": blob_id, "sensitivity": "public"},
+        "metadata": {"source_blob": blob_id, "sensitivity": "public", "facet": SECRET},
         "document": {"project": "library", "owner": "fixture-agent", "title": TITLE, "media_type": "text/markdown",
                      "source_locator": SECRET},
     })
@@ -84,16 +86,22 @@ async def test_private_blob_artifact_and_extraction_reads(blob_agent, origin):
     assert looked_up["registrations"][0]["source"] == ({"citation": SECRET} if trusted else None)
     assert looked_up["registrations"][0]["title"] == (TITLE if trusted else None)
 
-    for skill, args in [
-        ("blob_search", {}), ("blob_search", {"query": "Hazel", "fuzzy": True, "project": "library"}),
-        ("artifact_grep", {"mode": "indexed", "query": "Hazel", "fuzzy": True, "project": "library"}),
+    hits = (await harness.call("blob_search", origin=origin))["hits"]
+    assert hits
+    if not trusted:
+        assert all(hit["redacted"] == "private" and hit["title"] is None for hit in hits)
+        assert_hidden(hits)
+    for skill, args, collection in [
+        ("blob_search", {"query": "Hazel", "fuzzy": True, "project": "library"}, "hits"),
+        ("blob_search", {"metadata": {"facet": SECRET}}, "hits"),
+        ("artifact_grep", {"mode": "indexed", "query": "Hazel", "fuzzy": True, "project": "library"}, "hits"),
+        ("artifact_list", {"metadata": {"facet": SECRET}}, "artifacts"),
     ]:
-        hits = (await harness.call(skill, args, origin=origin))["hits"]
-        assert hits
-        if not trusted:
-            assert all(hit["redacted"] == "private" and hit["title"] is None for hit in hits)
-            assert all(hit.get("snippet") is None and "matched_terms" not in hit for hit in hits)
-            assert_hidden(hits)
+        result = await harness.call(skill, args, origin=origin)
+        if trusted:
+            assert result[collection]
+        else:
+            assert result[collection] == []
     location = await harness.call("blob_locate", {"document_id": public_sibling["document_id"]}, origin=origin)
     thumb = await harness.call("blob_thumbnail", {"blob_id": blob_id}, origin=origin)
     if trusted:
@@ -120,6 +128,10 @@ async def test_sensitivity_changes_are_attributed_append_only_and_live(blob_agen
     for origin in ("mcp", "unknown", None):
         denied = await harness.call("blob_set_sensitivity", {**args, "origin": "agent"}, origin=origin)
         assert denied["error"]["code"] == "forbidden"
+    forged = await harness.agent._dispatch_request({
+        "operation": "blob_set_sensitivity", "args": args, "origin": "operator", "principal": "ops",
+    })
+    assert forged["error"]["code"] == "forbidden"
     result = await harness.call("blob_set_sensitivity", args, origin="operator", principal="ops")
     assert result["registrations"] == 1 and result["sensitivity"] == "private"
     location = await harness.call("blob_locate", {"document_id": blob["document_id"]}, origin="mcp")
@@ -188,6 +200,96 @@ async def test_display_rechecks_private_policy_for_non_loopback_peers(blob_agent
         assert SECRET in (await browser.get(view["url"])).text
 
 
+async def test_composite_bus_only_private_metadata_blocks_remote_view_and_grep(blob_agent, monkeypatch):
+    harness, _, _ = blob_agent
+    original = harness.agent._backend
+    private = {"id": "art_bus_private", "kind": "note", "title": TITLE,
+               "metadata": {"sensitivity": "private", "facet": SECRET}}
+    public = {"id": "art_bus_public", "kind": "note", "title": "Public", "metadata": {"facet": SECRET}}
+    grep_calls = []
+
+    def bus(request):
+        path = request.url.path
+        if path.endswith("/content"):
+            return httpx.Response(200, json={"artifact": private, "text": SECRET, "truncated": False})
+        if path.endswith("/grep"):
+            grep_calls.append(request)
+            return httpx.Response(200, json={"error": "grep timed out"})
+        if path.endswith("/art_bus_private"):
+            return httpx.Response(200, json=private)
+        if path == "/v1/artifacts":
+            return httpx.Response(200, json=[private, public])
+        return httpx.Response(404)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bus)) as client:
+        harness.agent.set_backend(
+            CompositeArtifactBackend(original.local, BusBackedArtifactStore("http://bus.invalid", client=client)),
+        )
+        try:
+            args = {"id": private["id"], "pattern": "Hazel"}
+            result = await harness.call("artifact_grep", args, origin="mcp")
+            assert result["redacted"] == "private" and result["text"] is None
+            assert not grep_calls
+            assert "error" in await harness.call("artifact_grep", args)
+            assert len(grep_calls) == 1
+            filtered = await harness.call("artifact_list", {"limit": 1, "metadata": {"facet": SECRET}}, origin=None)
+            assert [item["id"] for item in filtered["artifacts"]] == [public["id"]]
+
+            view = await harness.call("display", {"artifacts": [{"id": private["id"]}]}, origin=None)
+            http_server = viewer_server.ensure_server()._server
+            get_request = http_server.get_request
+
+            def remote_peer():
+                sock, (_, port) = get_request()
+                return sock, ("192.0.2.10", port)
+
+            async with httpx.AsyncClient() as browser:
+                with monkeypatch.context() as patch:
+                    patch.setattr(http_server, "get_request", remote_peer)
+                    denied = await browser.get(view["url"])
+                    assert denied.status_code == 403 and SECRET not in denied.text
+                assert SECRET in (await browser.get(view["url"])).text
+        finally:
+            harness.agent.set_backend(original)
+
+
+async def test_filtered_search_limits_apply_to_public_matches(blob_agent):
+    harness, root, _ = blob_agent
+    public_blob = await harness.call("blob_put", {
+        **REGISTRATION, "path": str(make_pdf(root / "public.pdf", pages=2)),
+        "sensitivity": "public", "metadata": {"facet": SECRET},
+    })
+    private_blob = await register(harness, root)
+    for blob in (public_blob, private_blob):
+        await harness.call("doc_publish_extraction", {
+            "document_id": blob["document_id"], "extractor": "ocr", "extractor_version": "1", "model": "local",
+            "pages": [{"page_no": 1, "text": SECRET, "needs_review": False}],
+        })
+    for filters in ({"query": "Hazel"}, {"query": "Hazel", "fuzzy": True}, {"metadata": {"facet": SECRET}}):
+        result = await harness.call("blob_search", {**filters, "limit": 1}, origin="mcp")
+        assert [hit["blob_id"] for hit in result["hits"]] == [public_blob["blob_id"]]
+        assert not result["truncated"] and "next_cursor" not in result
+
+    public, private = [
+        await harness.call("artifact_create", {
+            "kind": "note", "title": title, "content": f"# {title}\n\n{SECRET}",
+            "metadata": {"source_blob": blob["blob_id"], "facet": SECRET},
+            "document": {"project": "notes", "owner": "fixture-agent", "title": title, "media_type": "text/markdown",
+                         "source_locator": title},
+        }) for blob, title in ((public_blob, "Public note"), (private_blob, TITLE))
+    ]
+    raw = await harness.call("artifact_grep", {"id": private["id"], "pattern": "("}, origin=None)
+    assert raw["redacted"] == "private" and raw["text"] is None
+    for fuzzy in [False, True]:
+        indexed = await harness.call("artifact_grep", {
+            "mode": "indexed", "project": "notes", "query": "Hazel", "limit": 1, "fuzzy": fuzzy,
+        }, origin=None)
+        assert [hit["handle"]["document_id"] for hit in indexed["hits"]] == [public["document_id"]]
+        assert not indexed["truncated"]
+    filtered = await harness.call("artifact_list", {"metadata": {"facet": SECRET}, "limit": 1}, origin=None)
+    assert [item["id"] for item in filtered["artifacts"]] == [public["id"]]
+
+
 async def test_private_distill_results_follow_source_policy(distill, monkeypatch):
     harness, local, root = distill
     path = make_pdf(root / "distill.pdf")
@@ -197,10 +299,11 @@ async def test_private_distill_results_follow_source_policy(distill, monkeypatch
     doc = blob["document_id"]
     ocr = await harness.call("doc_publish_extraction", {
         "document_id": doc, "extractor": "ocr", "extractor_version": "1", "model": "local",
-        "pages": [{"page_no": 1, "text": f"Warranty deed to {SECRET}.", "needs_review": False}],
+        "pages": [{"page_no": 1, "text": f"Warranty deed to {SECRET}. Paid $400 in 1855.", "needs_review": False}],
     })
     selector = {"document_id": doc, "version_id": ocr["version_id"], "profile": "deed"}
-    dispatcher(monkeypatch, local, lambda _: {"grantees": [{"name": fact(SECRET)}]})
+    dispatcher(monkeypatch, local, lambda _: {"grantees": [{"name": fact(SECRET)}],
+                                             "consideration": fact("$400"), "signing_date": fact("1855")})
     visible = await harness.call("artifact_distill", selector)
     assert visible["record"]["grantees"][0]["name"]["value"] == SECRET
     aid = visible["artifact_id"]
@@ -209,16 +312,32 @@ async def test_private_distill_results_follow_source_policy(distill, monkeypatch
     await local.distill_job_finish(item, visible)
     for origin in ("agent", "mcp", None):
         result = await harness.call("artifact_distill", selector, origin=origin)
-        hit, = (await harness.call("distill_search", {"query": "Hazel"}, origin=origin))["hits"]
         status = await harness.call("distill_status", job, origin=origin)
-        assert result["artifact_id"] == hit["artifact_id"] == status["items"][0]["artifact_id"] == aid
+        assert result["artifact_id"] == status["items"][0]["artifact_id"] == aid
         if origin == "agent":
-            assert SECRET in result["digest"] and hit["value"] == SECRET
+            assert SECRET in result["digest"]
             assert "redacted" not in status["items"][0]
         else:
-            assert result["record"] is None and result["digest"] is None and hit["value"] is None
-            assert result["redacted"] == hit["redacted"] == status["items"][0]["redacted"] == "private"
-            assert_hidden([result, hit, status])
+            assert result["record"] is None and result["digest"] is None
+            assert result["redacted"] == status["items"][0]["redacted"] == "private"
+            assert_hidden([result, status])
+        for filters in (
+            {"query": "Hazel"}, {"field": "grantees.name"}, {"value": "Hazel"},
+            {"field": "consideration", "min": 300, "max": 500},
+            {"field": "signing_date", "from": "1854", "to": "1856"},
+        ):
+            hits = (await harness.call("distill_search", filters, origin=origin))["hits"]
+            if origin == "agent":
+                assert [hit["artifact_id"] for hit in hits] == [aid]
+            else:
+                assert hits == []
+        if origin != "agent":
+            inventory = await harness.call("distill_search", {}, origin=origin)
+            assert inventory["hits"] and all(hit["redacted"] == "private" and hit["value"] is None
+                                             for hit in inventory["hits"])
+            batch = await harness.call("distill_many", {"profile": "deed", "query": "Hazel", "project": "archive"},
+                                       origin=origin)
+            assert batch["error"]["code"] == "not_found"
     assert (await harness.call("artifact_get", {"id": aid}, origin=None))["text"] is None
     await harness.call("blob_set_sensitivity", {"blob_id": blob["blob_id"], "sensitivity": "public", "reason": "release"})
     assert (await harness.call("distill_search", {"query": "Hazel"}, origin=None))["hits"][0]["value"] == SECRET

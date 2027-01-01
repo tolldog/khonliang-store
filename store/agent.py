@@ -69,14 +69,14 @@ from store.docs.retrieve import DocumentResponseError, budget_error, error_respo
 from store.docs.search import index_version, search, search_blobs
 from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
-from store.sensitivity import PRIVATE, Sensitivity, private_artifact, private_view
+from store.sensitivity import PRIVATE, Sensitivity, artifact_is_private, private_artifact, private_view
 from store.review.delivery import Delivery
 from store.review.items import Stale
 from store.review.ledger import Ledger
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 from store.viewer.review_site import ReviewSite
 from store.viewer.server import ViewerServer, blob_url, set_artifact_visibility, set_blob_provider
-from store.viewer.state import SessionRegistry
+from store.viewer.state import SessionRegistry, Tab
 
 logger = logging.getLogger(__name__)
 
@@ -989,15 +989,6 @@ class StoreAgent(BaseAgent):
 
         return await local._run_authority(run)
 
-    @staticmethod
-    def _is_private_artifact(policy, meta):
-        metadata = meta.get("metadata")
-        source_blob = metadata.get("source_blob") if isinstance(metadata, dict) else None
-        if policy is not None and policy.private(artifact_id=meta.get("id"), blob_id=source_blob):
-            return True
-        return (isinstance(metadata, dict) and metadata.get("sensitivity") == "private"
-                and (policy is None or not source_blob))
-
     async def _artifact_read(self, operation, artifact_id, **args):
         result = await operation(artifact_id, **args)
         if "error" in result:
@@ -1005,7 +996,7 @@ class StoreAgent(BaseAgent):
 
         def redact(result, policy):
             meta = result.get("artifact", result)
-            if not self._is_private_artifact(policy, meta):
+            if not artifact_is_private(meta, policy):
                 return result
             if "artifact" not in result:
                 return private_artifact(meta)
@@ -1022,6 +1013,7 @@ class StoreAgent(BaseAgent):
             since = parse_timestamp(args.get("since"))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+        omit_private = bool(metadata_filter) and not origin_is_trusted()
         items = await self._backend.list(
             session_id=str(args.get("session_id") or ""),
             kind=str(args.get("kind") or ""),
@@ -1029,6 +1021,7 @@ class StoreAgent(BaseAgent):
             limit=limit,
             metadata=metadata_filter,
             since=since,
+            **({"allow_private": False} if omit_private else {}),
         )
         # Pass error envelopes through verbatim — wrapping them as
         # {"artifacts": {"error": ...}} would let a callsite that
@@ -1036,10 +1029,17 @@ class StoreAgent(BaseAgent):
         # an "outage" envelope as a (corrupted) artifact list.
         if isinstance(items, dict) and "error" in items:
             return skill_artifact_result(items)
-        return await self._with_sensitivity({"artifacts": items}, lambda result, policy: {
-            "artifacts": [private_artifact(item) if self._is_private_artifact(policy, item) else item
-                          for item in result["artifacts"]],
-        })
+        def redact(result, policy):
+            visible = []
+            for item in result["artifacts"]:
+                if artifact_is_private(item, policy):
+                    if not omit_private:
+                        visible.append(private_artifact(item))
+                else:
+                    visible.append(item)
+            return {"artifacts": visible}
+
+        return await self._with_sensitivity({"artifacts": items}, redact)
 
     @handler("artifact_metadata")
     async def handle_artifact_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1100,6 +1100,20 @@ class StoreAgent(BaseAgent):
             max_chars = _int_arg(args, "max_chars", 4000)
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+        if not origin_is_trusted():
+            metadata = await self._backend.metadata(artifact_id)
+            if "error" in metadata:
+                return skill_artifact_result(metadata)
+
+            def redact(result, policy):
+                artifact = result.get("artifact", result)
+                if artifact_is_private(artifact, policy):
+                    return {"artifact": private_artifact(artifact), "text": None, **PRIVATE}
+                return {}
+
+            gated = await self._with_sensitivity(metadata, redact)
+            if gated:
+                return gated
         return await self._artifact_read(
             self._backend.grep, artifact_id,
             pattern=pattern,
@@ -1456,7 +1470,7 @@ class StoreAgent(BaseAgent):
             return _authority_unavailable()
         if self._distill_config is None:
             return artifact_error("invalid", self._distill_config_error)
-        job = await local.distill_job_create(self._distill_config, args)
+        job = await local.distill_job_create(self._distill_config, args, allow_private=origin_is_trusted())
         if "error" not in job:
             self._kick_distill_worker()
         return job
@@ -1759,14 +1773,17 @@ class StoreAgent(BaseAgent):
             return {"error": f"viewer display failed: {exc}"}
         return result
 
-    def _viewer_artifacts_are_public(self, artifact_ids: list[str]) -> bool:
+    def _viewer_artifacts_are_public(self, tabs: tuple[Tab, ...]) -> bool:
+        def public(policy=None):
+            return not any(artifact_is_private({"id": tab.artifact.id, "metadata": tab.metadata}, policy)
+                           for tab in tabs)
+
         local = self._local_authority()
         if local is None:
-            return True
+            return public()
         try:
             with self._blob_connection(local) as conn:
-                policy = Sensitivity(conn)
-                return not any(policy.private(artifact_id=aid) for aid in artifact_ids)
+                return public(Sensitivity(conn))
         except sqlite3.Error:
             return False
 
@@ -1806,8 +1823,10 @@ class StoreAgent(BaseAgent):
         )
         meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
         artifact = payload.get("artifact")
-        if self._local_authority() is None and isinstance(artifact, dict) and self._is_private_artifact(None, artifact):
-            meta = {**meta, "sensitivity": "private"}
+        artifact_metadata = artifact.get("metadata") if isinstance(artifact, dict) else None
+        if isinstance(artifact_metadata, dict):
+            meta = {**meta, **{key: artifact_metadata[key] for key in ("sensitivity", "source_blob")
+                              if key in artifact_metadata}}
         content_type = (
             meta.get("content_type")
             or payload.get("content_type")

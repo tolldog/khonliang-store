@@ -12,7 +12,7 @@ from typing import Any
 from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
 from store.schema import artifact_source_blob_sql
-from store.sensitivity import Sensitivity, private_view
+from store.sensitivity import private_source_sql, private_view
 
 
 _SCHEMA = """
@@ -222,7 +222,13 @@ def search_blobs(
     metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(metadata_json) > 32768:
         raise DocumentResponseError("invalid", "metadata filter is too large")
-    scope = json.dumps([query, project, kind, sensitivity, mime, metadata_json, *([True] if plan else [])])
+    omit_private = not allow_private and (query is not None or bool(metadata))
+    scope_parts = [query, project, kind, sensitivity, mime, metadata_json]
+    if plan:
+        scope_parts.append(True)
+    if omit_private:
+        scope_parts.append("public-only")
+    scope = json.dumps(scope_parts)
     prefix = "blobs:" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ":"
     offset = 0
     if cursor is not None:
@@ -236,6 +242,8 @@ def search_blobs(
     joins = """blob_registrations r JOIN documents rd USING(document_id) JOIN blobs b USING(body_hash)"""
 
     clauses, args = [], []
+    if omit_private:
+        clauses.append("b.sensitivity = 'public'")
     for column, value in (("rd.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("rd.media_type", mime)):
         if value is not None:
             clauses.append(f"{column} = ?")
@@ -274,6 +282,9 @@ def search_blobs(
                                      AND (a.id IS NOT NULL OR r.document_id = d.document_id)
             JOIN documents rd ON rd.document_id = r.document_id"""
         clauses.extend(("sr.active = 1", "doc_fts MATCH ?", "(a.id IS NOT NULL OR v.raw_sha256 = b.body_hash)"))
+        if omit_private:
+            private = private_source_sql("'artifact'", "a.id")
+            clauses.append(f"(a.id IS NULL OR NOT {private})")
         args.append(plan.match if plan else query)
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     hits = []
@@ -305,8 +316,7 @@ def search_blobs(
             if snippet:
                 hit["snippet"] = snippet
         if not allow_private and effective == "private":
-            hit = private_view(hit, keep=("blob_id", "document_id", "version_id", "page", "kind", "derived_kind"),
-                               hide=("title", "snippet") if query is not None else ("title",))
+            hit = private_view(hit, keep=("blob_id", "document_id", "kind"), hide=("title",))
         hits.append(hit)
     result = {"hits": hits, "truncated": truncated}
     if result["truncated"]:
@@ -315,7 +325,12 @@ def search_blobs(
 
 
 def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
-                 document_id: str | None, limit: int, *, plan: FuzzyQuery | None) -> list[dict[str, Any]]:
+                 document_id: str | None, limit: int, *, plan: FuzzyQuery | None,
+                 allow_private: bool) -> list[dict[str, Any]]:
+    where = "WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)"
+    if not allow_private:
+        private = private_source_sql("'version'", "v.version_id")
+        where += f" AND NOT {private}"
     rows = _query_rows(
         conn, "d.document_id, v.version_id, s.ordinal, s.heading_path_json, s.body_hash, d.title",
         """doc_fts
@@ -323,7 +338,7 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
            JOIN doc_versions v ON v.version_id = r.version_id
            JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
            JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal""",
-        "WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)",
+        where,
         (plan.match if plan else query, project, document_id, document_id),
         "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal", limit, snippet=True, plan=plan,
     )
@@ -351,17 +366,9 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
         hits = []
     else:
-        hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan)
+        hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan, allow_private=allow_private)
     result: dict[str, Any] = {"hits": hits[:limit], "truncated": len(hits) > limit}
     kept = result["hits"]
-    if not allow_private:
-        policy = Sensitivity(conn)
-        for index, hit in enumerate(kept):
-            ref = hit["handle"]
-            if policy.private(document_id=ref["document_id"], version_id=ref["version_id"]):
-                kept[index] = private_view({
-                    "handle": {**ref, "heading_path": None},
-                }, keep=("handle",), hide=("title", "snippet"))
     if wire_size(result) <= budget:
         return result
     if not kept:
@@ -369,7 +376,7 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
     # Keep ranked handles before optional labels/previews. Measure list
     # entries individually so large ranks don't repeatedly serialize pages.
     required = ("handle", "match", "matched_terms") if plan else ("handle",)
-    bare_hits = [hit if "redacted" in hit else {key: hit[key] for key in required} for hit in kept]
+    bare_hits = [{key: hit[key] for key in required} for hit in kept]
     entries = [wire_size(hit) + (2 if index else 0) for index, hit in enumerate(bare_hits)]
     size = wire_size({"hits": [], "truncated": result["truncated"]}) + sum(entries)
     if size > budget:
@@ -384,8 +391,6 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
             raise budget_error()
     result["hits"] = bare_hits
     for bare, hit in zip(bare_hits, kept, strict=False):
-        if "redacted" in hit:
-            continue
         for key in ("snippet", "title"):
             if key in hit:
                 extra = wire_size({key: hit[key]})

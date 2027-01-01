@@ -34,7 +34,7 @@ class StoreHarness(AgentTestHarness):
     async def call(self, operation, args=None, *, origin="agent", principal="fixture-agent"):
         if origin is None:
             return await super().call(operation, args)
-        return await self.agent._dispatch_request({
+        return await self.agent._dispatch_ws_request({
             "operation": operation, "args": args, "origin": origin, "principal": principal,
         })
 

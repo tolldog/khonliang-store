@@ -29,6 +29,7 @@ from typing import Any, Optional, Union
 from urllib.parse import quote
 
 import httpx
+from store.sensitivity import artifact_is_private
 
 
 logger = logging.getLogger(__name__)
@@ -310,6 +311,7 @@ class ArtifactBackend(abc.ABC):
         limit: int = 20,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
+        allow_private: bool = True,
     ) -> ListResult:
         """List artifact metadata, newest first.
 
@@ -456,6 +458,7 @@ class BusBackedArtifactStore(ArtifactBackend):
         limit: int = 20,
         metadata: Optional[dict[str, Any]] = None,
         since: Optional[float] = None,
+        allow_private: bool = True,
     ) -> ListResult:
         # The bus REST surface can't push down the metadata / since
         # predicates, so they're applied client-side below. That
@@ -493,7 +496,7 @@ class BusBackedArtifactStore(ArtifactBackend):
         limit = max(0, min(int(limit), MAX_LIST_LIMIT))
         if limit == 0:
             return []
-        filtering = bool(metadata) or since is not None
+        filtering = not allow_private or bool(metadata) or since is not None
         fetch_limit = MAX_LIST_LIMIT if filtering else limit
         params = {
             "session_id": session_id,
@@ -510,7 +513,9 @@ class BusBackedArtifactStore(ArtifactBackend):
         if isinstance(result, list):
             # This is the deprecated read path; the scalable in-SQL
             # filter lives on LocalArtifactStore.
-            filtered = apply_client_filters(result, metadata, since)
+            eligible = result if allow_private else [item for item in result
+                                                    if isinstance(item, dict) and not artifact_is_private(item)]
+            filtered = apply_client_filters(eligible, metadata, since)
             if (
                 filtering
                 and len(filtered) < limit

@@ -88,6 +88,6 @@ def run(local: "LocalArtifactStore", config, args, queue):
     return local._save_typed_distill(source, key, result, classification, cache)
 
 
-def create_job(local, config, args):
+def create_job(local, config, args, allow_private=True):
     _, profile, model = settings(config, args, required=True)
-    return local._distill_write(catalog.create_job, args, profile, model)
+    return local._distill_write(catalog.create_job, args, profile, model, allow_private)

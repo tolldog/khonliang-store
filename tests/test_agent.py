@@ -590,10 +590,10 @@ async def test_artifact_grep_threads_caps(harness, backend):
         "id": "art_a", "pattern": "needle",
         "context_lines": 3, "max_matches": 5, "max_chars": 1000,
     })
-    assert backend.calls == [(
-        "grep",
-        {"id": "art_a", "pattern": "needle", "context_lines": 3, "max_matches": 5, "max_chars": 1000},
-    )]
+    assert backend.calls == [
+        ("metadata", {"id": "art_a"}),
+        ("grep", {"id": "art_a", "pattern": "needle", "context_lines": 3, "max_matches": 5, "max_chars": 1000}),
+    ]
 
 
 # -- artifact_excerpt ---------------------------------------------------------

@@ -28,10 +28,34 @@ class Sensitivity:
                     return True
         return False
 
+    def public_blob(self, blob_id):
+        if not isinstance(blob_id, str) or not blob_id.startswith("blob_"):
+            return False
+        digest_prefix = blob_id[5:]
+        return self.conn.execute(
+            """SELECT 1 FROM blobs WHERE media_json IS NOT NULL AND sensitivity = 'public'
+                   AND substr(body_hash, 1, 24) = ?
+               UNION ALL
+               SELECT 1 FROM retired_blob_sensitivity WHERE sensitivity = 'public'
+                   AND substr(body_hash, 1, 24) = ?
+               LIMIT 1""",
+            (digest_prefix, digest_prefix),
+        ).fetchone() is not None
+
     def _resolve(self, kind, identifier):
-        return self.conn.execute(f"""
+        return self.conn.execute(
+            f"SELECT 1 WHERE {private_source_sql('?', '?')}", (kind, identifier),
+        ).fetchone() is not None
+
+
+def private_source_sql(kind_sql, id_sql):
+    """SQL predicate for sensitivity-aware filtering before ranking and pagination.
+
+    Both expressions are trusted query fragments, never request parameters.
+    """
+    return f"""EXISTS (
             WITH RECURSIVE sources(kind, id) AS (
-                VALUES (?, ?)
+                VALUES ({kind_sql}, {id_sql})
                 UNION
                 SELECT 'artifact', j.value FROM sources s JOIN artifacts a ON s.kind = 'artifact' AND a.id = s.id
                 JOIN json_each(CASE WHEN json_valid(a.source_artifacts) THEN a.source_artifacts END) j
@@ -84,7 +108,16 @@ class Sensitivity:
                                 AND substr(r.body_hash, 1, 24) = substr(({_SOURCE_BLOB}), 6)
                         )
                 )) LIMIT 1
-            """, (kind, identifier)).fetchone() is not None
+            )"""
+
+
+def artifact_is_private(artifact, policy=None):
+    metadata = artifact.get("metadata")
+    source_blob = metadata.get("source_blob") if isinstance(metadata, dict) else None
+    if policy is not None and policy.private(artifact_id=artifact.get("id"), blob_id=source_blob):
+        return True
+    return (isinstance(metadata, dict) and metadata.get("sensitivity") == "private"
+            and (policy is None or not policy.public_blob(source_blob)))
 
 
 def private_view(item, *, keep=(), hide=()):

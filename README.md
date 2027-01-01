@@ -104,6 +104,11 @@ exits nonzero if any entries fail.
 Private blob text, titles, citations, and derived text are visible only to
 on-host agents and the local operator. Other callers receive null text fields
 and `redacted: "private"`; private file locations and thumbnails are denied.
+Private artifacts are redacted before raw grep runs. Content-filtered
+searches omit private matches completely for untrusted callers: this includes
+indexed text searches, blob and artifact metadata filters, distill field/value
+and range searches, and query-based distill batches. Unfiltered listings can
+still include private IDs with redaction markers.
 The loopback viewer can still show private content. Shared bytes and their
 extractions inherit the most restrictive registration's sensitivity.
 Use `blob_set_sensitivity(blob_id, sensitivity, reason, project?)` from a

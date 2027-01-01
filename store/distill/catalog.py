@@ -13,7 +13,7 @@ from store.distill.evidence import Page, facts
 from store.distill.normalize import date_bounds
 from store.docs import storage
 from store.docs.blobs import _lookup
-from store.sensitivity import PRIVATE, Sensitivity
+from store.sensitivity import PRIVATE, Sensitivity, private_source_sql
 from store.docs.search import _fts_error
 
 _PAGE = re.compile(r"Page ([1-9][0-9]*)\Z")
@@ -276,6 +276,12 @@ def search(conn, args, allow_private=True):
             conditions.append(clause)
             params.append(value)
     _range_filters(args, conditions, params)
+    omit_private = not allow_private and any(
+        args.get(key) is not None for key in ("query", "field", "value", "min", "max", "from", "to")
+    )
+    if omit_private:
+        private = private_source_sql("'artifact'", "f.artifact_id")
+        conditions.append(f"NOT {private}")
     join = "JOIN distill_fts ON distill_fts.rowid = f.rowid" if query is not None else ""
     if args.get("project") is not None:
         join += " JOIN artifacts a ON a.id = f.artifact_id"
@@ -288,7 +294,7 @@ def search(conn, args, allow_private=True):
                 ORDER BY {rank}f.rowid DESC LIMIT ?""", (*params, limit),
         )
         hits = []
-        policy = None if allow_private else Sensitivity(conn)
+        policy = None if allow_private or omit_private else Sensitivity(conn)
         for aid, doc, ver, page, path, value, start, end, annotation in rows:
             hit = {"artifact_id": aid, "document_id": doc, "version_id": ver, "page": page}
             if policy is not None and policy.private(artifact_id=aid):
@@ -304,7 +310,7 @@ def search(conn, args, allow_private=True):
         raise
 
 
-def create_job(conn, args, profile, model):
+def create_job(conn, args, profile, model, allow_private=True):
     ids, query = args.get("ids"), _query_arg(args)
     project = text_arg(args, "project")
     direct = args.get("document_id") is not None or args.get("blob_id") is not None
@@ -323,7 +329,7 @@ def create_job(conn, args, profile, model):
         sources = [{"document_id": source.document_id, "version_id": source.version_id, "page": p}
                    for p in source.pages]
     else:
-        sources = _query_sources(conn, query, project)
+        sources = _query_sources(conn, query, project, allow_private=allow_private)
     if not sources:
         raise DistillError("not_found" if query else "invalid", "batch has no source items")
     job_id = f"dj_{uuid4().hex}"
@@ -333,17 +339,21 @@ def create_job(conn, args, profile, model):
     return {"job_id": job_id, "items": len(sources)}
 
 
-def _query_sources(conn, query, project):
+def _query_sources(conn, query, project, *, allow_private):
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
         return []
+    where = "WHERE doc_fts MATCH ? AND d.project = ?"
+    if not allow_private:
+        private = private_source_sql("'version'", "v.version_id")
+        where += f" AND NOT {private}"
     try:
         rows = conn.execute(
-            """SELECT d.document_id, v.version_id, s.heading FROM doc_fts
+            f"""SELECT d.document_id, v.version_id, s.heading FROM doc_fts
                JOIN doc_search_rows r ON r.rowid = doc_fts.rowid AND r.active = 1
                JOIN doc_versions v ON v.version_id = r.version_id
                JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
                JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal
-               WHERE doc_fts MATCH ? AND d.project = ?
+               {where}
                ORDER BY bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal""", (query, project),
         )
         return [{"document_id": doc, "version_id": ver, **({"page": page} if page else {})}
