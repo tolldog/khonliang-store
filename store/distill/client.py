@@ -10,6 +10,9 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 
+_MAX_RETRY_PREDICT = 8192
+
+
 class DistillError(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
@@ -23,6 +26,8 @@ class DistillConfig:
     classifier_model: str | None = None
     timeout_s: float = 120
     profile_dirs: tuple[Path, ...] = ()
+    num_ctx: int = 16384
+    num_predict: int = 4096
 
     @classmethod
     def from_section(cls, section, base: Path):
@@ -45,6 +50,13 @@ class DistillConfig:
         dirs = section.get("profile_dirs", [])
         if not isinstance(dirs, list) or any(not isinstance(p, str) or not p.strip() for p in dirs):
             raise ValueError("distill.profile_dirs must be an array of paths")
+        for key in ("num_ctx", "num_predict"):
+            value = section.get(key, getattr(defaults, key))
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"distill.{key} must be a positive integer")
+            values[key] = value
+        if values["num_predict"] >= values["num_ctx"]:
+            raise ValueError("distill.num_predict must be smaller than distill.num_ctx")
         return cls(**values, timeout_s=timeout, profile_dirs=tuple(base / Path(p).expanduser() for p in dirs))
 
 
@@ -92,16 +104,9 @@ def source_message(content: str, purpose: str) -> dict[str, str]:
     return {"role": "user", "content": content}
 
 
-def submit(config: DistillConfig, *, model: str, queue: str, messages: list, schema: dict) -> dict:
-    endpoint = loopback_endpoint(config.dispatcher_url)
-    payload = {
-        "model": model, "messages": messages, "format": schema, "queue": queue,
-        "caller": "store-typed", "timeout_s": config.timeout_s, "mode": "sync",
-        "options": {"temperature": 0},
-        "requirements": {"locality_acceptable": ["gpu_local", "cpu_local"]},
-    }
+def _dispatcher_result(endpoint, payload, timeout) -> dict:
     try:
-        response = _post(endpoint, payload, config.timeout_s + 5)
+        response = _post(endpoint, payload, timeout)
         response.raise_for_status()
     except httpx.TimeoutException:
         raise DistillError("unavailable", "typed distill dispatcher timed out") from None
@@ -114,8 +119,41 @@ def submit(config: DistillConfig, *, model: str, queue: str, messages: list, sch
         raise DistillError("unavailable", "cannot reach typed distill dispatcher") from None
     try:
         result = response.json()["result"]
-        if result.get("stop_reason") in {"length", "cancelled", "error"}:
+        if not isinstance(result, dict):
+            raise ValueError
+        return result
+    except (KeyError, TypeError, ValueError):
+        raise DistillError("invalid", "dispatcher did not return complete distill JSON") from None
+
+
+def submit(config: DistillConfig, *, model: str, queue: str, messages: list, schema: dict) -> dict:
+    endpoint = loopback_endpoint(config.dispatcher_url)
+    # Count instructions, examples and source text. Ollama's format schema
+    # constrains decoding separately; it is not part of the prompt messages.
+    prompt_chars = sum(len(message["content"]) for message in messages)
+
+    def request(num_predict):
+        # Approximately 3.5 chars per token; reserve space for the full output.
+        if prompt_chars * 2 > (config.num_ctx - num_predict) * 7:
+            raise DistillError("invalid", "source too long for one call; pass pages")
+        return _dispatcher_result(endpoint, {
+            "model": model, "messages": messages, "format": schema, "queue": queue,
+            "caller": "store-typed", "timeout_s": config.timeout_s, "mode": "sync",
+            "options": {"temperature": 0, "num_ctx": config.num_ctx, "num_predict": num_predict},
+            "requirements": {"locality_acceptable": ["gpu_local", "cpu_local"]},
+        }, config.timeout_s + 5)
+
+    result = request(config.num_predict)
+    if result.get("stop_reason") == "length":
+        retry_predict = min(2 * config.num_predict, _MAX_RETRY_PREDICT)
+        if retry_predict > config.num_predict:
+            result = request(retry_predict)
+        if result.get("stop_reason") == "length":
+            raise DistillError("invalid", "dispatcher reached the distill output limit; pass fewer pages")
+
+    try:
+        if result.get("stop_reason") in {"cancelled", "error"}:
             raise ValueError
         return json.loads(result["text"], parse_constant=_nonfinite, parse_float=_finite_float)
-    except (AttributeError, KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError):
         raise DistillError("invalid", "dispatcher did not return complete distill JSON") from None

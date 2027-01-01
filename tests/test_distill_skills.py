@@ -39,7 +39,8 @@ def dispatcher(monkeypatch, local, extract):
         with local._lock:
             assert not local._connect().in_transaction
         assert url == "http://127.0.0.1:8790/v1/submit"
-        assert body["caller"] == "store-typed" and body["options"] == {"temperature": 0}
+        assert body["caller"] == "store-typed"
+        assert body["options"] == {"temperature": 0, "num_ctx": 16384, "num_predict": 4096}
         assert body["mode"] == "sync" and body["requirements"]["locality_acceptable"] == ["gpu_local", "cpu_local"]
         assert timeout > body["timeout_s"]
         calls.append(body)

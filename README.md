@@ -213,8 +213,15 @@ distill:
   model: qwen2.5:7b
   classifier_model: null  # defaults to the configured model
   timeout_s: 120
+  num_ctx: 16384          # context available to each dispatcher call
+  num_predict: 4096       # token budget reserved for the response
   profile_dirs: []        # paths relative to the Store config file
 ```
+
+Store rejects prompts estimated to exceed the context left after reserving
+response tokens. Pass a smaller `pages` selection if this happens. On a
+generation length stop, Store retries once with a doubled response budget
+(up to 8192 tokens) if it fits in the same context.
 
 For privacy, Store refuses non-loopback dispatcher addresses and restricts
 dispatch to local engines. `qwen2.5:7b` is the default because it supports
