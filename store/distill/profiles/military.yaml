@@ -1,5 +1,5 @@
 name: military
-version: 2
+version: 3
 description: "Military enlistment, discharge, unit roster, or service biography."
 classify_hints: ["army","navy","enlisted","honorable discharge","campaign stars","service number","br. stars","eame","asiatic-pacific"]
 schema:
@@ -7,6 +7,14 @@ schema:
   additionalProperties: false
   properties:
     name: {$ref: '#/$defs/fact'}
+    parents: {type: array, items: {$ref: '#/$defs/fact'}}
+    spouse: {$ref: '#/$defs/fact'}
+    education: {type: array, items: {$ref: '#/$defs/fact'}}
+    residence: {$ref: '#/$defs/fact'}
+    hometown: {$ref: '#/$defs/fact'}
+    entry_date: {$ref: '#/$defs/fact'}
+    training_locations: {type: array, items: {$ref: '#/$defs/fact'}}
+    theater: {type: array, items: {$ref: '#/$defs/fact'}}
     serial_number: {$ref: '#/$defs/fact'}
     branch: {$ref: '#/$defs/fact'}
     unit: {type: array, items: {$ref: '#/$defs/fact'}}
@@ -69,7 +77,15 @@ schema:
                 page: {type: integer, minimum: 1}
                 start: {type: integer, minimum: 0}
                 end: {type: integer, minimum: 1}
-prompt: "Distinguish enlistment from induction and discharge. In WWII service bios, expand AP as Asiatic-Pacific ribbon, PL as Philippine Liberation, GCM as Good Conduct Medal, ETO as European Theater of Operations, and EAME as European-African-Middle Eastern campaign ribbon. “3 Br. Stars” means three bronze campaign/service stars on a theater ribbon, NOT the Bronze Star Medal unless written “Bronze Star Medal.” Preserve the abbreviation verbatim in evidence."
+prompt: >-
+  Record stated parents, spouse, education (including schools), residence, and hometown.
+  Record service entry date, training locations, rank, and theaters of service.
+  Keep a generic entry date separate from a stated enlistment or induction; do not conflate discharge with entry.
+  In WWII service bios, expand AP as Asiatic-Pacific ribbon, PL as Philippine Liberation,
+  GCM as Good Conduct Medal, ETO as European Theater of Operations, and EAME as
+  European-African-Middle Eastern campaign ribbon. “3 Br. Stars” means three bronze
+  campaign/service stars on a theater ribbon, NOT the Bronze Star Medal unless written
+  “Bronze Star Medal.” Preserve the abbreviation verbatim in evidence.
 value_rules:
   - value_pattern: 'Bronze Star Medal'
     evidence_must_match: 'Bronze Star( Medal)?\b(?!s)'
