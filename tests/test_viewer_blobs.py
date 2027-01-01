@@ -57,6 +57,22 @@ def test_blob_routes_allow_loopback_and_validate_thumbnail_options(blobs, monkey
         assert exc.value.code == 400
 
 
+def test_blob_url_decodes_id_and_corrupt_pdf_thumbnail_returns_400(blobs, tmp_path):
+    blob_id = "broken PDF/%"
+    path = tmp_path / "broken.pdf"
+    data = b"%PDF-1.7\nnot a PDF document"
+    path.write_bytes(data)
+    viewer_server.set_blob_provider({blob_id: (path, "application/pdf", "public")}.get)
+    url = viewer_server.blob_url(blob_id)
+
+    with urlopen(url, timeout=2) as response:
+        assert response.headers.get_content_type() == "application/pdf"
+        assert response.read() == data
+    with pytest.raises(HTTPError) as exc:
+        urlopen(f"{url}/thumb", timeout=2)
+    assert exc.value.code == 400
+
+
 def test_blob_url_keeps_loopback_with_a_display_bound_to_lan(blobs, monkeypatch):
     private, _, path = blobs
     lan_viewer = SimpleNamespace(_server=SimpleNamespace(server_address=("192.0.2.1", 1234)))

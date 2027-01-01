@@ -31,7 +31,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from shutil import copyfileobj
 from typing import Any, Optional
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
 
@@ -330,10 +330,10 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 self._send(200, "text/plain; charset=utf-8", b"ok")
                 return
             if len(parts) == 2 and parts[0] == "blob":
-                self._serve_blob(parts[1])
+                self._serve_blob(unquote(parts[1]))
                 return
             if len(parts) == 3 and parts[0] == "blob" and parts[2] == "thumb":
-                self._serve_blob(parts[1], thumb_query=parsed.query)
+                self._serve_blob(unquote(parts[1]), thumb_query=parsed.query)
                 return
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
@@ -386,7 +386,7 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 except FileNotFoundError:
                     self._send(404, "text/plain; charset=utf-8", b"unknown blob")
                     return
-                except (ValueError, OSError, Image.DecompressionBombError):
+                except (ValueError, OSError, RuntimeError, Image.DecompressionBombError):
                     self._send(400, "text/plain; charset=utf-8", b"invalid thumbnail request")
                     return
                 self._send(200, "image/jpeg", jpeg)
