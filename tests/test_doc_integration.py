@@ -121,6 +121,24 @@ async def test_real_storage_round_trip_and_pinned_citation(store_agent, tmp_path
 
 
 @pytest.mark.asyncio
+async def test_idempotent_publication_without_selectors_reuses_original_binding(store_agent, tmp_path):
+    request = _create(DOC_V1, "selector-free")
+    del request["document"]["legacy_id"], request["document"]["source_locator"]
+
+    published = await store_agent.call("artifact_create", request)
+    replayed = await store_agent.call("artifact_create", request)
+    assert replayed == published
+
+    with closing(sqlite3.connect(tmp_path / "artifacts.db")) as conn:
+        assert conn.execute("SELECT document_id, head_version_id FROM documents").fetchall() == [
+            (published["document_id"], published["version_id"]),
+        ]
+        assert conn.execute("SELECT version_id, raw_artifact_id FROM doc_versions").fetchall() == [
+            (published["version_id"], published["id"]),
+        ]
+
+
+@pytest.mark.asyncio
 async def test_fresh_publication_reactivates_a_version_but_replay_does_not(store_agent, tmp_path):
     text_a = "# State\nfirststate\n"
     text_b = "# State\nsecondstate\n"
