@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import secrets
 import sqlite3
 from typing import Any
 
+from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
 
 
@@ -91,16 +94,62 @@ def _fts_error(exc: sqlite3.OperationalError) -> None:
         raise DocumentResponseError("invalid", "invalid FTS5 query") from exc
 
 
+def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
+                snippet: bool = False, plan: FuzzyQuery | None = None):
+    """Yield top rows and optional OCR match information, without scoring raw text in Python."""
+    preview = ", snippet(doc_fts, -1, '[', ']', '…', 16)" if snippet or plan is not None else ""
+    try:
+        if plan is None:
+            rows = conn.execute(
+                f"SELECT {columns}{preview} FROM {joins} {where} ORDER BY {order} LIMIT ? OFFSET ?",
+                (*args, limit, offset),
+            )
+            for row in rows:
+                yield row, {}
+            return
+
+        # Count matching term groups from FTS postings. Long sections and
+        # scattered terms are ranked correctly without loading their text.
+        score = " + ".join(["(doc_fts.rowid IN (SELECT rowid FROM doc_fts WHERE doc_fts MATCH ?))"]
+                           * len(plan.groups))
+        marker = secrets.token_hex(12)
+        start, end = f"\x1f{marker}", f"\x1e{marker}"
+        openings = re.compile(re.escape(start) + "(.+?)" + re.escape(end))
+        rows = conn.execute(
+            f"""WITH ranked AS MATERIALIZED (
+                    SELECT {columns}, doc_fts.rowid AS match_rowid, d.document_id AS sort_document,
+                           s.ordinal AS sort_ordinal, bm25(doc_fts, 4.0, 1.0) AS relevance,
+                           {score} AS coverage, {score} AS exact_count
+                    FROM {joins} {where}
+                    ORDER BY coverage DESC, exact_count DESC, relevance, sort_document, sort_ordinal
+                    LIMIT ? OFFSET ?
+                )
+                SELECT ranked.*, highlight(doc_fts, 0, ?, ?), highlight(doc_fts, 1, ?, ?){preview}
+                FROM ranked CROSS JOIN doc_fts ON doc_fts.rowid = ranked.match_rowid
+                WHERE doc_fts MATCH ?
+                ORDER BY coverage DESC, exact_count DESC, relevance, sort_document, sort_ordinal""",
+            (*plan.groups, *plan.exact, *args, limit, offset, start, end, start, end, plan.match),
+        )
+        for *fields, _, _, _, _, coverage, exact, heading, body, excerpt in rows:
+            yield (*fields, excerpt), plan.describe(heading, body, openings=openings, coverage=coverage, exact=exact)
+    except sqlite3.OperationalError as exc:
+        _fts_error(exc)
+        raise
+
+
 def search_blobs(
     conn: sqlite3.Connection, *, query: str | None = None, project: str | None = None,
     kind: str | None = None, sensitivity: str | None = None, mime: str | None = None,
-    metadata: dict | None = None, limit: int = 20, cursor: str | None = None,
+    metadata: dict | None = None, limit: int = 20, cursor: str | None = None, fuzzy: bool = False,
 ) -> dict[str, Any]:
     """Discover registrations or rank matching head pages, with filter-bound pagination."""
     if query is not None and (
         not isinstance(query, str) or not query.strip() or len(query) > 1024 or "\x00" in query
     ):
         raise DocumentResponseError("invalid", "query must be 1–1024 characters of FTS5 syntax")
+    if type(fuzzy) is not bool:
+        raise DocumentResponseError("invalid", "fuzzy must be a boolean")
+    plan = FuzzyQuery.parse(query) if fuzzy and query is not None else None
     if type(limit) is not int or not 1 <= limit <= 100:
         raise DocumentResponseError("invalid", "limit must be between 1 and 100")
     for value in (project, kind, sensitivity, mime):
@@ -111,7 +160,7 @@ def search_blobs(
     metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(metadata_json) > 32768:
         raise DocumentResponseError("invalid", "metadata filter is too large")
-    scope = json.dumps([query, project, kind, sensitivity, mime, metadata_json])
+    scope = json.dumps([query, project, kind, sensitivity, mime, metadata_json, *([True] if plan else [])])
     prefix = "blobs:" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ":"
     offset = 0
     if cursor is not None:
@@ -142,79 +191,71 @@ def search_blobs(
     if query is not None:
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
             return {"hits": [], "truncated": False}
-        columns += ", d.head_version_id, s.heading, snippet(doc_fts, -1, '[', ']', '…', 16)"
+        columns += ", d.head_version_id, s.heading"
         joins += """
             JOIN doc_versions v ON v.version_id = d.head_version_id AND v.raw_sha256 = r.body_hash
             JOIN doc_sections s ON s.version_id = v.version_id AND s.page_metadata_json IS NOT NULL
             JOIN doc_search_rows sr ON sr.version_id = s.version_id AND sr.ordinal = s.ordinal AND sr.active = 1
             JOIN doc_fts ON doc_fts.rowid = sr.rowid"""
         clauses.append("doc_fts MATCH ?")
-        args.append(query)
+        args.append(plan.match if plan else query)
         order = "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal"
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
-    try:
-        rows = conn.execute(
-            f"SELECT {columns} FROM {joins} {where} ORDER BY {order} LIMIT ? OFFSET ?",
-            (*args, limit + 1, offset),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        _fts_error(exc)
-        raise
     hits = []
-    for digest, doc, title, blob_kind, *match in rows[:limit]:
-        hit = {"blob_id": f"blob_{digest[:24]}", "document_id": doc, "title": title, "kind": blob_kind}
+    rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
+                       snippet=query is not None, plan=plan)
+    for (digest, doc, title, blob_kind, *match), description in rows:
+        hit = {"blob_id": f"blob_{digest[:24]}", "document_id": doc, "title": title, "kind": blob_kind,
+               **description}
         if match:
             version, heading, snippet = match
             hit.update(version_id=version, page=int(heading.removeprefix("Page ")))
             if snippet:
                 hit["snippet"] = snippet[:320]
         hits.append(hit)
-    result = {"hits": hits, "truncated": len(rows) > limit}
+    result = {"hits": hits[:limit], "truncated": len(hits) > limit}
     if result["truncated"]:
-        result["next_cursor"] = prefix + str(offset + len(hits))
+        result["next_cursor"] = prefix + str(offset + limit)
     return result
 
 
 def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
-                 document_id: str | None, limit: int) -> list[dict[str, Any]]:
-    try:
-        rows = conn.execute(
-            """SELECT d.document_id, v.version_id, s.ordinal, s.heading_path_json, s.body_hash,
-                      snippet(doc_fts, -1, '[', ']', '…', 16), d.title
-               FROM doc_fts
-               JOIN doc_search_rows r ON r.rowid = doc_fts.rowid AND r.active = 1
-               JOIN doc_versions v ON v.version_id = r.version_id
-               JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
-               JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal
-               WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)
-               ORDER BY bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal
-               LIMIT ?""",
-            (query, project, document_id, document_id, limit),
-        )
-        return [
-            {"handle": handle(doc, version, {
-                "ordinal": ordinal, "heading_path": json.loads(path), "body_hash": digest,
-            }), **({"snippet": snippet[:320]} if snippet else {}), **({"title": title} if title else {})}
-            for doc, version, ordinal, path, digest, snippet, title in rows
-        ]
-    except sqlite3.OperationalError as exc:
-        _fts_error(exc)
-        raise
+                 document_id: str | None, limit: int, *, plan: FuzzyQuery | None) -> list[dict[str, Any]]:
+    rows = _query_rows(
+        conn, "d.document_id, v.version_id, s.ordinal, s.heading_path_json, s.body_hash, d.title",
+        """doc_fts
+           JOIN doc_search_rows r ON r.rowid = doc_fts.rowid AND r.active = 1
+           JOIN doc_versions v ON v.version_id = r.version_id
+           JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
+           JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal""",
+        "WHERE doc_fts MATCH ? AND d.project = ? AND (? IS NULL OR d.document_id = ?)",
+        (plan.match if plan else query, project, document_id, document_id),
+        "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal", limit, snippet=True, plan=plan,
+    )
+    return [
+        {"handle": handle(doc, version, {
+            "ordinal": ordinal, "heading_path": json.loads(path), "body_hash": digest,
+        }), **({"snippet": snippet[:320]} if snippet else {}), **({"title": title} if title else {}), **description}
+        for (doc, version, ordinal, path, digest, title, snippet), description in rows
+    ]
 
 
 def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
-           document_id: str | None = None, limit: int = 10, budget: int = 4000) -> dict[str, Any]:
+           document_id: str | None = None, limit: int = 10, budget: int = 4000, fuzzy: bool = False) -> dict[str, Any]:
     if budget < 1:
         raise budget_error()
     if not query.strip() or len(query) > 1024 or "\x00" in query:
         raise DocumentResponseError("invalid", "query must be 1–1024 characters of FTS5 syntax")
     if not 1 <= limit <= 100:
         raise DocumentResponseError("invalid", "limit must be between 1 and 100")
+    if type(fuzzy) is not bool:
+        raise DocumentResponseError("invalid", "fuzzy must be a boolean")
+    plan = FuzzyQuery.parse(query) if fuzzy else None
     project = project_scope(conn, project, document_id=document_id)
     if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
         hits = []
     else:
-        hits = _ranked_hits(conn, query, project, document_id, limit + 1)
+        hits = _ranked_hits(conn, query, project, document_id, limit + 1, plan=plan)
     result: dict[str, Any] = {"hits": hits[:limit], "truncated": len(hits) > limit}
     kept = result["hits"]
     if wire_size(result) <= budget:
@@ -223,7 +264,8 @@ def search(conn: sqlite3.Connection, query: str, *, project: str | None = None,
         raise budget_error()
     # Keep ranked handles before optional labels/previews. Measure list
     # entries individually so large ranks don't repeatedly serialize pages.
-    bare_hits = [{"handle": hit["handle"]} for hit in kept]
+    required = ("handle", "match", "matched_terms") if plan else ("handle",)
+    bare_hits = [{key: hit[key] for key in required} for hit in kept]
     entries = [wire_size(hit) + (2 if index else 0) for index, hit in enumerate(bare_hits)]
     size = wire_size({"hits": [], "truncated": result["truncated"]}) + sum(entries)
     if size > budget:

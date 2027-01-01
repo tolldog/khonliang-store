@@ -123,6 +123,32 @@ blob private until collection; private responses are served only to loopback
 viewer clients. `blob_search` lists registrations by metadata or searches
 current OCR sections and returns their page numbers.
 
+For either `blob_search(query=...)` or `artifact_grep(mode="indexed", ...)`,
+set `fuzzy=true` to search across common OCR misreadings. For example,
+`query="Philip Hoy"` can find a section containing `Rev. Philip Hay`. Fuzzy
+queries accept up to 16 distinct plain-text words, not FTS5 operators.
+Words of at least three characters use up to 64 alternatives, each making
+one replacement from this table:
+
+| Interchangeable characters or sequences |
+| --- |
+| `a`, `o`, `e`, `u`, `i` |
+| `rn`, `m` |
+| `cl`, `d` |
+| `li` or `il` ↔ `h` |
+| `u`, `n` |
+| `c`, `e` |
+| `1`, `l`, `I` |
+| `0`, `O` |
+| `5`, `S` |
+| `8`, `B` |
+
+A hit matching more query words in the same section ranks higher. Among hits
+with equal coverage, more exact spellings rank higher. Fuzzy hits include
+`matched_terms` (spellings found in the text) and `match` (`exact` if the
+matched words needed no substitutions, otherwise `ocr_variant`). The default
+`fuzzy=false` retains ordinary FTS5 syntax and results.
+
 `doc_publish_extraction` publishes literal text in one `Page N` section per
 page. Later batches for the same raw bytes and extractor version extend or
 replace pages. `doc_extraction_get` returns the latest matching extraction or
