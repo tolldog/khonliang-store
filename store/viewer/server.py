@@ -1,35 +1,41 @@
 """HTTP server backing the display(artifacts) skill.
 
-Threaded :mod:`http.server` based — keeps the runtime stdlib-only
-and avoids dragging an async framework into the agent for what's
-fundamentally a single-process read-only render tier.
+Threaded :mod:`http.server` based — keeps the HTTP stack stdlib-only
+and avoids dragging an async framework into the read-only render tier.
 
 Lifecycle (per the FR):
 
-* Lazy start on first ``ensure_server`` call. One server per agent
-  process; subsequent calls return the cached instance.
+* Lazy start on first use. The agent process reuses its viewer; a
+  separate loopback listener is needed for blob URLs only when the
+  viewer was explicitly bound to a non-loopback interface.
 * No idle-shutdown / no TTL. The viewer survives until the agent
   process exits.
 * Listen on IPv4 loopback by default. Other bind addresses require
   an explicit host.
 
 Tabs carry their pre-fetched payload (``content_type / body /
-metadata``); the server only renders, never fetches. Pre-fetching
-runs on the agent's event loop at ``display`` time and avoids the
-async-loop-from-thread cross-talk that would come with on-demand
-fetching from inside the HTTP handler.
+metadata``). Blob routes use a synchronous provider for local,
+materialized files; handlers don't call into the agent's event loop.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import socket
 import threading
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import ip_address
+from pathlib import Path
+from shutil import copyfileobj
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
+from PIL import Image
+
+from store.docs.media import render_page
 from store.viewer.renderers import render
 from store.viewer.state import SessionRegistry
 from store.viewer.templates import render_session_page
@@ -81,8 +87,8 @@ def _csp_with_nonce(nonce: str) -> str:
 class ViewerServer:
     """Thread-owned HTTP server holding viewer state.
 
-    A single instance per agent process is the documented contract;
-    use :func:`ensure_server` rather than constructing directly.
+    Use :func:`ensure_server` for the shared artifact viewer rather
+    than constructing a server directly.
     """
 
     def __init__(
@@ -150,6 +156,34 @@ class ViewerServer:
 
 _LOCK = threading.Lock()
 _SERVER: Optional[ViewerServer] = None
+_BLOB_SERVER: ViewerServer | None = None
+_BLOB_PROVIDER: Callable[[str], tuple[Path, str, str] | None] | None = None
+
+
+def set_blob_provider(fn: Callable[[str], tuple[Path, str, str] | None]) -> None:
+    """Register a thread-safe provider returning (path, MIME type, sensitivity)."""
+    global _BLOB_PROVIDER
+    _BLOB_PROVIDER = fn
+
+
+def blob_url(blob_id: str) -> str:
+    """Return a loopback blob URL, starting the viewer if necessary."""
+    global _BLOB_SERVER
+    server = ensure_server()
+    bound_ip = ip_address(server._server.server_address[0])
+    if bound_ip.is_unspecified:
+        base = f"http://127.0.0.1:{server.port}"
+    elif bound_ip.is_loopback:
+        base = f"http://{bound_ip}:{server.port}"
+    else:
+        # An explicitly selected interface need not accept loopback
+        # traffic. Keep display's bind address unchanged.
+        with _LOCK:
+            if _BLOB_SERVER is None:
+                _BLOB_SERVER = ViewerServer(host="127.0.0.1", port=0, registry=SessionRegistry())
+                _BLOB_SERVER.start()
+            base = _BLOB_SERVER.base_url
+    return f"{base}/blob/{quote(blob_id, safe='')}"
 
 
 def ensure_server(
@@ -187,12 +221,16 @@ def ensure_server(
 
 
 def _reset_for_tests() -> None:
-    """Test-only hook: stop and clear the cached singleton."""
-    global _SERVER
+    """Test-only hook: stop the cached singleton and drop the provider."""
+    global _SERVER, _BLOB_SERVER, _BLOB_PROVIDER
     with _LOCK:
         if _SERVER is not None:
             _SERVER.shutdown()
             _SERVER = None
+        if _BLOB_SERVER is not None:
+            _BLOB_SERVER.shutdown()
+            _BLOB_SERVER = None
+        _BLOB_PROVIDER = None
 
 
 def _is_unusable_external_host(name: str) -> bool:
@@ -291,6 +329,12 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             if len(parts) == 1 and parts[0] == "healthz":
                 self._send(200, "text/plain; charset=utf-8", b"ok")
                 return
+            if len(parts) == 2 and parts[0] == "blob":
+                self._serve_blob(parts[1])
+                return
+            if len(parts) == 3 and parts[0] == "blob" and parts[2] == "thumb":
+                self._serve_blob(parts[1], thumb_query=parsed.query)
+                return
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         def do_DELETE(self) -> None:  # noqa: N802
@@ -321,6 +365,40 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         # -- helpers ---------------------------------------------------------
+
+        def _serve_blob(self, blob_id: str, *, thumb_query: str | None = None) -> None:
+            provider = _BLOB_PROVIDER
+            blob = provider(blob_id) if provider is not None else None
+            if blob is None:
+                self._send(404, "text/plain; charset=utf-8", b"unknown blob")
+                return
+            path, mime, sensitivity = blob
+            # Check the socket peer, not user-controlled forwarding headers.
+            if sensitivity != "public" and not ip_address(self.client_address[0]).is_loopback:
+                self._send(403, "text/plain; charset=utf-8", b"forbidden")
+                return
+            if thumb_query is not None:
+                try:
+                    params = parse_qs(thumb_query, keep_blank_values=True)
+                    page = int(params.get("page", ["1"])[0])
+                    max_px = min(int(params.get("max_px", ["512"])[0]), 1024)
+                    jpeg = render_page(path, page, max_px)
+                except FileNotFoundError:
+                    self._send(404, "text/plain; charset=utf-8", b"unknown blob")
+                    return
+                except (ValueError, OSError, Image.DecompressionBombError):
+                    self._send(400, "text/plain; charset=utf-8", b"invalid thumbnail request")
+                    return
+                self._send(200, "image/jpeg", jpeg)
+                return
+            try:
+                stream = path.open("rb")
+            except FileNotFoundError:
+                self._send(404, "text/plain; charset=utf-8", b"unknown blob")
+                return
+            with stream:
+                self._send_headers(200, mime, os.fstat(stream.fileno()).st_size)
+                copyfileobj(stream, self.wfile)
 
         def _serve_session(self, session_id: str) -> None:
             # Snapshot under the registry lock so a concurrent
@@ -363,9 +441,16 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             *,
             csp: Optional[str] = None,
         ) -> None:
+            self._send_headers(status, content_type, len(body), csp=csp)
+            if body:
+                self.wfile.write(body)
+
+        def _send_headers(
+            self, status: int, content_type: str, size: int, *, csp: str | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(size))
             self.send_header("Content-Security-Policy", csp or _CSP_HEADER)
             self.send_header("X-Content-Type-Options", "nosniff")
             # session_id is the only guard on the URL — Referer
@@ -376,7 +461,5 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             # the tab.
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
-            if body:
-                self.wfile.write(body)
 
     return _Handler
