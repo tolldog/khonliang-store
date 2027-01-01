@@ -63,6 +63,48 @@ identity. Project scoping prevents accidental cross-project results, not
 access by a malicious caller; the trust boundary is the loopback-bound bus
 (audit FAB-01).
 
+## Blobs
+
+The store registers local scans, PDFs, maps, photos, and renders as blobs.
+Run the importer on the store host, with files under one of the store's
+configured `blobs.allowed_roots`. It sends file paths to `store-primary`
+through the local bus; it does not upload the file contents. Use `--dry-run`
+to preview the registrations without contacting the bus.
+
+```bash
+python scripts/import_blobs.py --project archives --owner archivist --dry-run /srv/scans
+python scripts/import_blobs.py --project archives --owner archivist /srv/scans
+python scripts/import_blobs.py --owner archivist --manifest manifest.json
+```
+
+The manifest is a JSON array of entries such as:
+
+```json
+[
+  {
+    "path": "scans/map.tif",
+    "title": "Township map",
+    "kind": "map",
+    "project": "archives",
+    "sensitivity": "private",
+    "source": {"repository": "Town archive", "citation": "Box 2"},
+    "metadata": {"year": 1900}
+  }
+]
+```
+
+Relative manifest paths are resolved from the manifest's directory. An entry's
+project overrides `--project`; `--owner` applies to every entry. The title
+defaults to the file stem and kind defaults to `pdf` for PDFs, `scan` for
+TIFFs, and `photo` for other supported image extensions. Sensitivity defaults
+to `private`. The summary distinguishes new bytes from new registrations
+of existing bytes and counts near-duplicate matches and errors. An import
+exits nonzero if any entries fail.
+
+The viewer serves private blobs and thumbnails only to loopback clients.
+Media decoding also has a per-image or rendered PDF page pixel limit
+(default: 50 million), tunable with `KHONLIANG_BLOB_MAX_PIXELS` on the store.
+
 ## Phase status
 
 - **Phase 1 — scaffold** ✅ shipped (PR #1).
