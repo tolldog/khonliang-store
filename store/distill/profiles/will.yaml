@@ -1,5 +1,5 @@
 name: will
-version: 2
+version: 3
 description: "A testator’s last will or codicil."
 classify_hints: ["last will","last will and testament","testator","bequeath","codicil"]
 schema:
@@ -8,8 +8,8 @@ schema:
   properties:
     testator: {$ref: '#/$defs/fact'}
     residence: {$ref: '#/$defs/fact'}
-    signed_date: {$ref: '#/$defs/fact'}
-    probated_date: {$ref: '#/$defs/fact'}
+    signed_date: {$ref: '#/$defs/fact', normalize: date}
+    probated_date: {$ref: '#/$defs/fact', normalize: date}
     executor: {type: array, items: {$ref: '#/$defs/fact'}}
     witnesses: {type: array, items: {$ref: '#/$defs/fact'}}
     bequests:
@@ -21,7 +21,7 @@ schema:
           beneficiary: {$ref: '#/$defs/fact'}
           relationship: {$ref: '#/$defs/fact'}
           property: {$ref: '#/$defs/fact'}
-          amount: {$ref: '#/$defs/fact'}
+          amount: {$ref: '#/$defs/fact', normalize: money}
           conditions: {$ref: '#/$defs/fact'}
     children_named: {type: array, items: {$ref: '#/$defs/fact'}}
     probate_order_book: {$ref: '#/$defs/fact'}

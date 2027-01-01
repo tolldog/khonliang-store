@@ -195,7 +195,7 @@ For an evidence-backed record, use a named profile or `auto`.
 | `artifact_distill` | Exactly one of `id`, `document_id`, or `blob_id`. Typed options: `profile`, `version_id` (with `document_id`), `page` or `pages`, `purpose`, `model`, and `cache` (default `true`). |
 | `distill_many` | `profile` (required), `model` (optional), and one of `ids`, `document_id` or `blob_id` (optionally with `page` or `pages`), or `query` plus `project`. A document batch may pin `version_id`. Returns `job_id` and the number of `items`. |
 | `distill_status` | `job_id`. Returns totals, progress, and each item's source, status, artifact ID or error. Unfinished items resume when the Store agent restarts. |
-| `distill_search` | `query` (FTS5 expression), `field` (dotted path), `value` (case-insensitive substring), `profile`, `project`, `limit` (default 20, max 100). Filters combine with AND. An array does not add an index to a search path: e.g. `field=grantees.name`, `value=Reed`. |
+| `distill_search` | `query` (FTS5 expression), `field` (dotted path), `value` (case-insensitive substring), `profile`, `project`, `limit` (default 20, max 100). With `field`, use `min`/`max` for numeric bounds or `from`/`to` for ISO date bounds. All bounds are inclusive and may be one-sided. Filters combine with AND. An array does not add an index to a search path: e.g. `field=grantees.name`, `value=Reed`. |
 
 Built-in profiles: `deed`, `will`, `probate_estate`, `court_case`,
 `obituary_funeral`, `military`, `census`, `county_history_bio`, `directory_atlas`,
@@ -214,13 +214,27 @@ Each non-null fact includes its value, the source quote, and `{page, start,
 end}` offsets into that page's text (zero-based characters, exclusive end).
 The span proves the provenance of the quote for each value. Quotes must match
 whole words or a whole number, allowing only whitespace and case differences.
-The profile guides how the model normalizes values; Store checks that
-normalization only where the profile declares a `value_rules` check. Facts
-that cannot be verified become null and are listed with `path` and `reason`
-in `dropped_fields`. The final record must pass the profile schema. The digest
-uses verified fields only, and `needs_review` is true if any selected OCR page
-is flagged. Field search returns the stored artifact, document and version IDs,
-page, path, value, and span.
+Profiles may declare `value_rules` checks for particular values. Facts that
+cannot be verified become null and are listed with `path` and `reason` in
+`dropped_fields`. Verified facts must pass the profile schema. The digest uses
+verified fields only, and `needs_review` is true if any selected OCR page is flagged.
+
+For fields with a normalizer, Store keeps `value`, `evidence`, and `span` as
+before and adds `normalized` without another model call. These annotations
+are extra keys on stored facts, beyond the profile schema used to validate
+the underlying fact. The result must be supported by the evidence quote.
+`money`, `number` (including acres), and `year` return JSON numbers; `date`
+returns an ISO string (`YYYY`, `YYYY-MM`, or `YYYY-MM-DD`). Dates and years
+carry `normalize_precision` and are normalized only for years 1500–2100.
+Explicit Old Style (Julian) dates are not normalized or converted. A failed
+or ambiguous parse keeps the original fact with `normalized: null` and a
+`normalize_reason`. Field search returns the artifact, document and version
+IDs, page, path, value, span, and any normalization annotation. Date ranges
+match partial dates that overlap the requested range: `field=signing_date`,
+`from=1854`, `to=1854` finds a deed signed that year. For a dollar amount,
+use `field=consideration`, `min=200`, `max=300`. Older typed records keep their
+original values and remain text-searchable; re-distill them to enable range
+search.
 
 Typed results are saved as `distillation` artifacts. Set `purpose` to select
 a specific subject or entry on a page. Store reuses results on the same
@@ -255,10 +269,12 @@ An optional `value_rules` list pairs a `value_pattern` with an
 `evidence_must_match` regular expression. Both patterns are case-insensitive;
 when the first matches a value, the second must match its source quote.
 A fact schema should allow null or an object with `value`, `evidence`, and
-`span`; omit `span` from examples because Store derives it. A same-named
-profile replaces an existing one only with `override: true`. Increment
-`version` when changing the schema, prompt, rules, or examples to invalidate
-old records lazily.
+`span`; omit `span` from examples because Store derives it. A field schema can
+declare `normalize: money`, `date`, `number` (`acres` is an alias), or `year`
+next to its `type` or `$ref`. Do not include the resulting annotations in
+examples; Store derives them after evidence verification. A same-named profile
+replaces an existing one only with `override: true`. Increment `version` when
+changing a profile to invalidate old records lazily.
 
 ## Phase status
 

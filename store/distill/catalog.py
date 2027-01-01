@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import math
 import re
 import sqlite3
 import time
@@ -9,6 +10,7 @@ from uuid import uuid4
 
 from store.distill.client import DistillError
 from store.distill.evidence import Page, facts
+from store.distill.normalize import date_bounds
 from store.docs import storage
 from store.docs.blobs import _lookup
 from store.docs.search import _fts_error
@@ -184,10 +186,23 @@ def index_record(conn, aid, source, profile, record):
         for path, fact in facts(record):
             span, value = fact["span"], fact["value"]
             encoded = encode(value)
+            normalized = fact.get("normalized")
+            number, date_start, date_end = None, None, None
+            if isinstance(normalized, (int, float)):
+                number = normalized
+            if isinstance(normalized, str):
+                date_start, date_end = date_bounds(normalized)
+            elif fact.get("normalize_precision") == "year":
+                date_start, date_end = date_bounds(f"{normalized:04}")
+            annotation = (encode({key: fact[key] for key in ("normalized", "normalize_precision", "normalize_reason")
+                                  if key in fact}) if "normalized" in fact else None)
             yield (aid, source.document_id, source.version_id, span["page"], profile, path,
-                   value if isinstance(value, str) else encoded, encoded, span["start"], span["end"])
+                   value if isinstance(value, str) else encoded, encoded, span["start"], span["end"],
+                   annotation, number, date_start, date_end)
     conn.executemany("""INSERT INTO distill_fields(artifact_id, document_id, version_id, page, profile,
-                           path, value, value_json, span_start, span_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows())
+                           path, value, value_json, span_start, span_end, normalization_json, normalized_number,
+                           normalized_date_start, normalized_date_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     rows())
 
 
 def _query_arg(args):
@@ -195,6 +210,53 @@ def _query_arg(args):
     if query is not None and (len(query) > 1024 or "\x00" in query):
         raise DistillError("invalid", "query must be 1–1024 characters of FTS5 syntax")
     return query
+
+
+def _numeric_bound(args, key):
+    value = args.get(key)
+    if value is None:
+        return None
+    if type(value) in (int, float):
+        try:
+            number = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(number):
+                return number
+    raise DistillError("invalid", f"{key} must be a finite number")
+
+
+def _date_bound(args, key, index):
+    value = text_arg(args, key)
+    if value is None:
+        return None
+    bounds = date_bounds(value)
+    if bounds is None:
+        raise DistillError("invalid", f"{key} must be an ISO date (YYYY, YYYY-MM or YYYY-MM-DD)")
+    return bounds[index]
+
+
+def _range_filters(args, conditions, params):
+    minimum, maximum = (_numeric_bound(args, key) for key in ("min", "max"))
+    start, end = _date_bound(args, "from", 0), _date_bound(args, "to", 1)
+    numeric = minimum is not None or maximum is not None
+    calendar = start is not None or end is not None
+    if (numeric or calendar) and args.get("field") is None:
+        raise DistillError("invalid", "range filters require field")
+    if numeric and calendar:
+        raise DistillError("invalid", "use either min/max or from/to, not both")
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise DistillError("invalid", "min must not exceed max")
+    if start is not None and end is not None and start > end:
+        raise DistillError("invalid", "from must not be after to")
+    if calendar:
+        conditions.append("f.normalized_date_start IS NOT NULL")
+    for value, clause in ((minimum, "f.normalized_number >= ?"), (maximum, "f.normalized_number <= ?"),
+                          (start, "f.normalized_date_end >= ?"), (end, "f.normalized_date_start <= ?")):
+        if value is not None:
+            conditions.append(clause)
+            params.append(value)
 
 
 def search(conn, args):
@@ -212,6 +274,7 @@ def search(conn, args):
         if value is not None:
             conditions.append(clause)
             params.append(value)
+    _range_filters(args, conditions, params)
     join = "JOIN distill_fts ON distill_fts.rowid = f.rowid" if query is not None else ""
     if args.get("project") is not None:
         join += " JOIN artifacts a ON a.id = f.artifact_id"
@@ -220,12 +283,13 @@ def search(conn, args):
     try:
         rows = conn.execute(
             f"""SELECT f.artifact_id, f.document_id, f.version_id, f.page, f.path,
-                       f.value_json, f.span_start, f.span_end FROM distill_fields f {join} {where}
+                       f.value_json, f.span_start, f.span_end, f.normalization_json FROM distill_fields f {join} {where}
                 ORDER BY {rank}f.rowid DESC LIMIT ?""", (*params, limit),
         )
         return {"hits": [{"artifact_id": aid, "document_id": doc, "version_id": ver, "page": page,
-                          "path": path, "value": json.loads(value), "span": {"page": page, "start": start, "end": end}}
-                         for aid, doc, ver, page, path, value, start, end in rows]}
+                          "path": path, "value": json.loads(value), "span": {"page": page, "start": start, "end": end},
+                          **(json.loads(annotation) if annotation is not None else {})}
+                         for aid, doc, ver, page, path, value, start, end, annotation in rows]}
     except sqlite3.OperationalError as exc:
         _fts_error(exc)
         raise

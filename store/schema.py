@@ -224,8 +224,19 @@ _DERIVED_BLOB_DOCUMENTS = (
     f"""CREATE INDEX idx_artifacts_source_blob ON artifacts(({_SOURCE_BLOB}))
         WHERE ({_SOURCE_BLOB}) IS NOT NULL""",
 )
+_DISTILL_NORMALIZATION = (
+    "ALTER TABLE distill_fields ADD COLUMN normalization_json TEXT",
+    "ALTER TABLE distill_fields ADD COLUMN normalized_number REAL",
+    "ALTER TABLE distill_fields ADD COLUMN normalized_date_start TEXT",
+    "ALTER TABLE distill_fields ADD COLUMN normalized_date_end TEXT",
+    """CREATE INDEX idx_distill_fields_number ON distill_fields(path, normalized_number)
+       WHERE normalized_number IS NOT NULL""",
+    """CREATE INDEX idx_distill_fields_date ON distill_fields(path, normalized_date_start, normalized_date_end)
+       WHERE normalized_date_start IS NOT NULL""",
+)
 _MIGRATIONS = (
     _LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL, _DERIVED_BLOB_DOCUMENTS,
+    _DISTILL_NORMALIZATION,
 )
 
 
