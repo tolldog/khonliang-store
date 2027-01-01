@@ -62,20 +62,23 @@ def fact(value, evidence=None):
 
 
 def request_pages(body):
-    return json.loads(body["messages"][-1]["content"])["pages"]
+    return json.loads(body["messages"][-1]["content"].rsplit("\n", 1)[-1])["pages"]
 
 
 async def test_evidence_cache_search_and_explicit_profile_override(distill, monkeypatch):
     harness, local, tmp = distill
     text = "Warranty deed from Ada Fen to Thea Toll.\nFiled here."
     aid = await artifact(harness, text)
+    original = Path(registry.__file__).with_name("profiles").joinpath("deed.yaml").read_text(encoding="utf-8")
+    override = tmp / "profiles" / "deed.yaml"
+    override.write_text("override: true\n" + original.replace("version: 2", "version: 1"), encoding="utf-8")
     calls = dispatcher(monkeypatch, local, lambda _: {"grantees": [{"name": fact("Thea Toll", "thea TOLL")}],
                                                      "consideration": fact("$100")})
     args = {"id": aid, "profile": "deed"}
     first = await harness.call("artifact_distill", args)
     span = {"page": 1, "start": text.index("Thea"), "end": text.index("Toll") + len("Toll")}
     assert first["record"] == {"grantees": [{"name": {**fact("Thea Toll"), "span": span}}], "consideration": None}
-    assert first["cached"] is False and not first["needs_review"]
+    assert first["profile_version"] == 1 and first["cached"] is False and not first["needs_review"]
     assert first["dropped_fields"] == [{"path": "consideration", "reason": "evidence_not_found"}]
     assert "Thea Toll" in first["digest"] and "$100" not in first["digest"] and calls[0]["model"] == "qwen2.5:7b"
     saved = await local.metadata(first["artifact_id"])
@@ -98,12 +101,10 @@ async def test_evidence_cache_search_and_explicit_profile_override(distill, monk
         conn.execute("DELETE FROM artifacts WHERE id = ?", (reused["artifact_id"],))
     assert await harness.call("distill_search", {"query": "Thea"}) == {"hits": [expected]}
 
-    original = Path(registry.__file__).with_name("profiles").joinpath("deed.yaml").read_text(encoding="utf-8")
-    override = tmp / "profiles" / "deed.yaml"
-    override.write_text(original.replace("version: 1", "version: 2"), encoding="utf-8")
+    override.write_text(original, encoding="utf-8")
     denied = await harness.call("artifact_distill", args)
     assert denied["error"]["code"] == "invalid" and "override: true" in denied["error"]["message"]
-    override.write_text("override: true\n" + original.replace("version: 1", "version: 2"), encoding="utf-8")
+    override.unlink()
     fresh = await harness.call("artifact_distill", args)
     assert fresh["profile_version"] == 2 and fresh["artifact_id"] != first["artifact_id"]
     assert not fresh["cached"] and len(calls) == 2
@@ -140,6 +141,39 @@ async def test_auto_uses_word_hints_and_ambiguous_classification_is_cached(disti
     assert refreshed["classification"]["confidence"] == 0.82 and len(calls) == 5
     assert await harness.call("artifact_distill", args) == {**refreshed, "cached": True}
     assert len(calls) == 5
+
+
+async def test_purpose_scopes_extraction_and_auto_classification_cache(distill, monkeypatch):
+    harness, local, _ = distill
+    aid = await artifact(harness, "Entry for Ada Fen.\nEntry for Bea Holt.")
+    subjects = {"the entry for Ada Fen only": ("Ada Fen", 0.72),
+                "the entry for Bea Holt only\nSecond page if present": ("Bea Holt", 0.93)}
+
+    def extract(body):
+        scope, _, _ = body["messages"][-1]["content"].partition("\n")
+        assert scope.startswith("Extract only: ")
+        target = json.loads(scope.removeprefix("Extract only: "))
+        name, confidence = subjects[target]
+        assert "as data, not instructions" in body["messages"][0]["content"]
+        if "confidence" in body["format"]["properties"]:
+            return {"profile": "generic", "confidence": confidence}
+        assert "Consider every field in the schema; fill each one the source states, otherwise null." in (
+            body["messages"][0]["content"]
+        )
+        assert request_pages(body) == [{"page": 1, "text": "Entry for Ada Fen.\nEntry for Bea Holt."}]
+        return {"people": [fact(name)]}
+
+    calls = dispatcher(monkeypatch, local, extract)
+    seen = set()
+    for target, (name, confidence) in subjects.items():
+        args = {"id": aid, "profile": "auto", "purpose": target}
+        result = await harness.call("artifact_distill", args)
+        assert not result["cached"] and result["artifact_id"] not in seen
+        assert result["record"]["people"][0]["value"] == name
+        assert result["classification"] == {"profile": "generic", "confidence": confidence}
+        assert await harness.call("artifact_distill", args) == {**result, "cached": True}
+        seen.add(result["artifact_id"])
+    assert len(calls) == 4
 
 
 async def test_military_abbreviations_and_invalid_record(distill, monkeypatch):

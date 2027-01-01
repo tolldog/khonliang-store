@@ -1,5 +1,5 @@
 name: deed
-version: 1
+version: 2
 description: "A conveyance of land, including deeds and mortgages."
 classify_hints: ["grantor","grantee","conveys","consideration","warranty deed","quitclaim","township","metes and bounds"]
 schema:

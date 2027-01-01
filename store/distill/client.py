@@ -85,6 +85,13 @@ def _finite_float(value):
     return result
 
 
+def source_message(content: str, purpose: str) -> dict[str, str]:
+    if purpose:
+        # Encode the scope as a single data value even if it contains newlines.
+        content = f"Extract only: {json.dumps(purpose, ensure_ascii=False)}\n{content}"
+    return {"role": "user", "content": content}
+
+
 def submit(config: DistillConfig, *, model: str, queue: str, messages: list, schema: dict) -> dict:
     endpoint = loopback_endpoint(config.dispatcher_url)
     payload = {

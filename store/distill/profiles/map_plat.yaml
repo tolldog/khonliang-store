@@ -1,5 +1,5 @@
 name: map_plat
-version: 1
+version: 2
 description: "A labeled map or plat of a tract, place, or subdivision."
 classify_hints: ["map scale","plat of","scale 1:","surveyed by","subdivision plat","north arrow"]
 schema:

@@ -1,5 +1,5 @@
 name: county_history_bio
-version: 1
+version: 2
 description: "A biographical entry from a county or local history."
 classify_hints: ["county history","biographical sketch","early settlers","settled in","pioneer of"]
 schema:

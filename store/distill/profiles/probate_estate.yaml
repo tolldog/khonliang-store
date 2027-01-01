@@ -1,5 +1,5 @@
 name: probate_estate
-version: 1
+version: 2
 description: "Estate administration, probate files, claims, and inventories."
 classify_hints: ["estate of","letters of administration","administrator","inventory and appraisement","estate claims"]
 schema:

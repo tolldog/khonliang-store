@@ -1,5 +1,5 @@
 name: will
-version: 1
+version: 2
 description: "A testator’s last will or codicil."
 classify_hints: ["last will","last will and testament","testator","bequeath","codicil"]
 schema:
