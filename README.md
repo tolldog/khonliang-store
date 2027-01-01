@@ -125,6 +125,14 @@ current OCR sections and returns one hit per raw blob and page. A project filter
 selects a registration in that project. Without it, each hit reports the
 earliest matching registration and the total `registrations` count.
 
+Search also includes indexed documents whose source artifact has a
+`metadata.source_blob` pointing to the blob. A derived result carries the
+derived document and version IDs, its artifact kind (`derived_kind`), and an
+optional `metadata.page`. Search filters still apply to the source blob's
+registration, not the derived document. Each matching derived document
+appears once per source blob and is listed under `blob_metadata.derived`.
+Derived documents do not move the source registration's OCR head.
+
 For either `blob_search(query=...)` or `artifact_grep(mode="indexed", ...)`,
 set `fuzzy=true` to search across common OCR misreadings. For example,
 `query="Philip Hoy"` can find a section containing `Rev. Philip Hay`. Fuzzy
