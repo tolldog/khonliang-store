@@ -17,6 +17,7 @@ import pymupdf
 import pytest
 import pytest_asyncio
 from khonliang_bus import BaseAgent
+from khonliang_bus.context import _request_scope
 from khonliang_bus.testing import AgentTestHarness
 from PIL import Image
 
@@ -34,9 +35,9 @@ class StoreHarness(AgentTestHarness):
     async def call(self, operation, args=None, *, origin="agent", principal="fixture-agent"):
         if origin is None:
             return await super().call(operation, args)
-        return await self.agent._dispatch_ws_request({
-            "operation": operation, "args": args, "origin": origin, "principal": principal,
-        })
+        message = {"operation": operation, "args": args, "origin": origin, "principal": principal}
+        with _request_scope(message, from_websocket=True):
+            return await self.agent._dispatch_request(message)
 
 
 @pytest_asyncio.fixture

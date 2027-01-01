@@ -19,7 +19,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from store.artifacts import ArtifactBackend, ListResult, apply_client_filters, parse_timestamp
+from store.artifacts import ArtifactBackend, ListResult, parse_timestamp
 from store.local_store import MAX_LIST_LIMIT, LocalArtifactStore
 from store.sensitivity import artifact_is_private
 
@@ -310,7 +310,7 @@ class CompositeArtifactBackend(ArtifactBackend):
         fallback_limit = min(MAX_LIST_LIMIT, limit + len(local)) if allow_private else MAX_LIST_LIMIT
         fallback = await self._fallback.list(
             session_id=session_id, kind=kind, producer=producer, limit=fallback_limit,
-            metadata=metadata if allow_private else None, since=since,
+            metadata=metadata, since=since,
         )
         if isinstance(fallback, dict):
             # Fallback errored; surface what we got from local
@@ -336,7 +336,6 @@ class CompositeArtifactBackend(ArtifactBackend):
                 fallback = eligible["artifacts"]
             else:
                 fallback = [item for item in fallback if isinstance(item, dict) and not artifact_is_private(item)]
-            fallback = apply_client_filters(fallback, metadata, None)
         seen_ids = {
             item.get("id")
             for item in local
