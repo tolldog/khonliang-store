@@ -82,8 +82,9 @@ def test_tiff_16bit_pages_render_and_hash_in_order(tmp_path):
             assert 170 < max(top, bottom) < 230
             assert (top > bottom) is descending
 
-    # Horizontal dHash doesn't see vertical ramps after EXIF rotation, so
-    # write the same pages without rotation to exercise ordered page hashes.
+    # Both ramps become vertical when oriented; horizontal dHash then sees
+    # no left-to-right differences. Without rotation the hashes discriminate.
+    assert media.page_dhashes(path) == ["0000000000000000", "0000000000000000"]
     first.save(path, save_all=True, append_images=[second])
     hashes = media.page_dhashes(path)
     assert hashes == ["0000000000000000", "ffffffffffffffff"]

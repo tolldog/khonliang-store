@@ -178,7 +178,10 @@ def render_page(path: Path, page: int, max_px: int) -> bytes:
         with _open_pdf(path) as pdf:
             raster = _render_pdf(pdf, page, max_px)
     else:
-        with Image.open(path) as image:
+        # Opening via a stream disables Pillow's filename-based mmap
+        # shortcut, which maps raw TIFF data using its already-oriented
+        # dimensions before the TIFF decoder applies EXIF orientation.
+        with path.open("rb") as stream, Image.open(stream) as image:
             if page > 1 and image.format != "TIFF":
                 raise ValueError(f"page {page} is out of range")
             try:
@@ -212,7 +215,8 @@ def page_dhashes(path: Path, max_pages: int = 500) -> list[str]:
         with _open_pdf(path) as pdf:
             return [_dhash(_render_pdf(pdf, page, _HASH_RENDER_PX))
                     for page in range(1, min(pdf.page_count, max_pages) + 1)]
-    with Image.open(path) as image:
+    # Like render_page, keep raw TIFF frames off Pillow's mmap path.
+    with path.open("rb") as stream, Image.open(stream) as image:
         if image.format != "TIFF":
             return [_dhash(_render_image(image, _HASH_RENDER_PX))]
         # Walk sequentially instead of reading n_frames, which scans the
