@@ -1,9 +1,11 @@
 import base64
+import fcntl
 import hashlib
 import ipaddress
 import os
 import sqlite3
 import stat
+import time
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +16,7 @@ from urllib.request import urlopen
 import pymupdf
 import pytest
 import pytest_asyncio
+from khonliang_bus import BaseAgent
 from khonliang_bus.testing import AgentTestHarness
 from PIL import Image
 
@@ -246,3 +249,81 @@ async def test_private_viewer_request_rejects_before_cache_and_storage_errors_ar
     with pytest.raises(HTTPError) as unavailable:
         urlopen(url, timeout=2)
     assert unavailable.value.code == 503
+
+
+async def test_catalog_failure_removes_prepared_pack(blob_agent, monkeypatch):
+    harness, root, db = blob_agent
+    path = make_pdf(root / "one.pdf")
+    publish = blob_storage.storage.publish_pack
+
+    def fail_publication(conn, pack, entries, now):
+        assert Path(pack.path_or_uri).is_file()
+        publish(conn, pack, entries, now)
+        raise sqlite3.OperationalError("injected catalog write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(blob_storage.storage, "publish_pack", fail_publication)
+        result = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    assert result["error"]["code"] == "unavailable"
+    assert list((db.parent / "doc-packs").glob("*.pack")) == []
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT body_hash FROM blobs").fetchall() == []
+
+    retried = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    assert retried["bytes_stored"] and retried["registration_created"]
+
+
+async def test_startup_removes_only_old_uncataloged_pack_and_inactive_staging(blob_agent, monkeypatch):
+    harness, root, db = blob_agent
+    put = await harness.call("blob_put", {**REGISTRATION, "path": str(make_pdf(root / "one.pdf"))})
+    with closing(sqlite3.connect(db)) as conn:
+        pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
+    cataloged = Path(pack)
+    abandoned = cataloged.parent / ("a" * 64 + ".pack")
+    new_pack = cataloged.parent / ("b" * 64 + ".pack")
+    partial = cataloged.parent / ".writing-abandoned"
+    for loose in (abandoned, new_pack, partial):
+        loose.write_bytes(b"incomplete publication")
+    old_stage, current_stage, active_stage, unrelated = (
+        db.parent / name for name in ("blob-stage-old", "blob-stage-new", "blob-stage-active", "unrelated")
+    )
+    for directory in (old_stage, current_stage, active_stage, unrelated):
+        directory.mkdir()
+        (directory / "input").write_bytes(b"staged body")
+    stale = time.time() - 3601
+    for path in (cataloged, abandoned, partial, old_stage, active_stage, unrelated):
+        os.utime(path, (stale, stale))
+
+    async def no_bus(_agent):
+        return None
+
+    monkeypatch.setattr(BaseAgent, "start", no_bus)
+    active_fd = os.open(active_stage, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(active_fd, fcntl.LOCK_SH)
+        await harness.agent.start()
+    finally:
+        os.close(active_fd)
+    assert not abandoned.exists() and not partial.exists() and not old_stage.exists()
+    for keep in (cataloged, new_pack, current_stage, active_stage, unrelated):
+        assert keep.exists()
+    located = await harness.call("blob_locate", {"blob_id": put["blob_id"]})
+    assert Path(located["path"]).read_bytes() == (root / "one.pdf").read_bytes()
+
+
+async def test_near_duplicate_read_failure_does_not_fail_committed_put(blob_agent, monkeypatch):
+    harness, root, _ = blob_agent
+    path = make_pdf(root / "one.pdf")
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("injected lookup failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(blob_storage, "_near_duplicates", unavailable)
+        put = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    assert put["bytes_stored"] and put["registration_created"]
+    assert put["near_duplicates"] == [] and put["near_duplicates_error"]
+    retry = await harness.call("blob_put", {**REGISTRATION, "path": str(path)})
+    assert retry["document_id"] == put["document_id"]
+    assert not retry["bytes_stored"] and not retry["registration_created"]
+    assert "near_duplicates_error" not in retry

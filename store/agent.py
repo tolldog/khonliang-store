@@ -370,9 +370,13 @@ class StoreAgent(BaseAgent):
         return previous
 
     async def start(self) -> None:
-        if self._maintenance_interval and self._local_authority() is not None:
-            self._maintenance_stop.clear()
-            self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
+        if self._local_authority() is not None:
+            cleanup = await self._blob_call(self._blobs.cleanup_startup, {}, manages_connection=True)
+            if "error" in cleanup:
+                logger.warning("Store could not clean up stale blob staging files")
+            if self._maintenance_interval:
+                self._maintenance_stop.clear()
+                self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
         try:
             await super().start()
         finally:

@@ -112,7 +112,9 @@ from exactly one configured filesystem path, enabled public HTTP(S) URL, or
 inline base64 input (up to 1 MiB decoded). Bytes are shared by SHA-256; a
 registration is a document in the caller's project and owner scope. Its initial
 `raw` version has no text sections. Near-duplicate pages are reported, never
-merged. Configure the allowed roots, URL fetch, and size limits under `blobs`.
+merged. If the duplicate lookup fails after registration, `blob_put` still
+succeeds and returns a `near_duplicates_error` note. Configure the allowed
+roots, URL fetch, and size limits under `blobs`.
 
 Use `blob_metadata` for provenance and extraction summaries, `blob_locate`
 for a verified read-only cache path and loopback viewer URL, and

@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import base64
 import errno
+import fcntl
 import grp
 import hashlib
 import http.client
 import io
 import ipaddress
 import json
+import logging
 import math
 import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import stat
@@ -29,13 +32,18 @@ from urllib.parse import urljoin, urlsplit
 
 from PIL import Image
 
-from . import DocumentConflict, DocumentInvalid, DocumentNotFound, DocumentUnavailable
+from . import DocumentConflict, DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from . import media, storage
 from .packs import prepare_file_pack, restore_file_pack
 from .retrieve import budget_error, wire_size
 from .search import deactivate_version, index_version, init_search
 
+logger = logging.getLogger(__name__)
+
 MIB = 1024 * 1024
+_STAGING_PREFIX = "blob-stage-"
+_STALE_STAGE_SECONDS = 3600
+_PACK_NAME = re.compile(r"([0-9a-f]{64})\.pack")
 RESPONSE_LIMIT = 2 * MIB
 _KINDS = {"scan", "pdf", "map", "photo", "render"}
 _SENSITIVITIES = {"public", "private"}
@@ -168,6 +176,30 @@ def _open_url(url: str):
         finally:
             connection.close()
     raise DocumentInvalid("too many url redirects")
+
+
+@contextmanager
+def _staging_file(directory: Path):
+    with tempfile.TemporaryDirectory(dir=directory, prefix=_STAGING_PREFIX) as name:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH)
+            yield Path(name) / "input"
+        finally:
+            os.close(fd)
+
+
+def _file_database(conn) -> Path | None:
+    return next((Path(path) for _, name, path in conn.execute("PRAGMA database_list")
+                 if name == "main" and path), None)
+
+
+def _stale_file(path: Path, cutoff: float) -> bool:
+    try:
+        state = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISREG(state.st_mode) and state.st_mtime < cutoff
 
 
 def _stage(config: BlobConfig, destination: Path, path, url, content_b64):
@@ -323,16 +355,57 @@ class BlobStore:
         except KeyError:
             self._cache_gid = os.getegid()
 
+    def cleanup_startup(self, connection):
+        """Recover file-backed blob storage after interrupted publication."""
+        with connection() as conn:
+            database = _file_database(conn)
+        if database is None:
+            return {}
+        cutoff = time.time() - _STALE_STAGE_SECONDS
+        directory = database.parent
+        pack_dir = directory / "doc-packs"
+        if pack_dir.is_dir():
+            stale = [(path, _PACK_NAME.fullmatch(path.name)) for path in pack_dir.iterdir()
+                     if (path.suffix == ".pack" or path.name.startswith(".writing-")) and _stale_file(path, cutoff)]
+            if stale:
+                with connection() as conn, storage._write(conn):
+                    for path, match in stale:
+                        if not _stale_file(path, cutoff):
+                            continue
+                        if match is not None:
+                            self._remove_uncataloged_pack(conn, match[1], path)
+                        elif path.name.startswith(".writing-"):
+                            path.unlink(missing_ok=True)
+
+        for path in directory.glob(f"{_STAGING_PREFIX}*"):
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except OSError as exc:
+                if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+                    continue
+                raise
+            try:
+                if os.fstat(fd).st_mtime >= cutoff:
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                shutil.rmtree(path)
+            except FileNotFoundError:
+                pass
+            finally:
+                os.close(fd)
+        return {}
+
     def put(self, connection, *, project, owner, title, kind, path=None, url=None, content_b64=None,
             source=None, sensitivity="private", metadata=None, source_locator=None):
         fields = _registration(project, owner, title, kind, source, sensitivity, metadata, source_locator)
         with connection() as conn:
-            database = next((Path(path) for _, name, path in conn.execute("PRAGMA database_list")
-                             if name == "main" and path), None)
+            database = _file_database(conn)
         if database is None:
             raise DocumentInvalid("binary blobs require a file-backed database")
-        with tempfile.TemporaryDirectory(dir=database.parent) as directory:
-            staged = Path(directory) / "input"
+        with _staging_file(database.parent) as staged:
             try:
                 hasher, size, fallback = _stage(self.config, staged, path, url, content_b64)
             except (OSError, http.client.HTTPException) as exc:
@@ -383,17 +456,26 @@ class BlobStore:
                             )]
                         document_id, created = _register(conn, digest, info["mime"], fields, now)
                         break
-            except DocumentConflict:
+            except BaseException:
                 if prepared is not None:
-                    with connection() as conn, storage._write(conn):
-                        self._remove_uncataloged_pack(conn, prepared[0].key, prepared[0].path_or_uri)
+                    try:
+                        with connection() as conn, storage._write(conn):
+                            self._remove_uncataloged_pack(conn, prepared[0].key, prepared[0].path_or_uri)
+                    except (DocumentError, OSError, sqlite3.Error):
+                        logger.warning("cannot clean up an unpublished blob pack", exc_info=True)
                 raise
-        with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
-            near = _near_duplicates(reader, digest, hashes)
-        return {"blob_id": _blob_id(digest), "document_id": document_id, "sha256": digest, "size": size,
-                "mime": info["mime"], "page_count": info["page_count"],
-                **{key: info[key] for key in ("width", "height") if info.get(key) is not None},
-                "registration_created": created, "bytes_stored": bytes_stored, "near_duplicates": near}
+        result = {"blob_id": _blob_id(digest), "document_id": document_id, "sha256": digest, "size": size,
+                  "mime": info["mime"], "page_count": info["page_count"],
+                  **{key: info[key] for key in ("width", "height") if info.get(key) is not None},
+                  "registration_created": created, "bytes_stored": bytes_stored, "near_duplicates": []}
+        if hashes:
+            try:
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+                    result["near_duplicates"] = _near_duplicates(reader, digest, hashes)
+            except sqlite3.OperationalError:
+                logger.warning("near-duplicate lookup failed after blob commit", exc_info=True)
+                result["near_duplicates_error"] = "near-duplicate lookup unavailable"
+        return result
 
     def link(self, conn, *, blob_id, project, owner, title, kind, source=None,
              sensitivity="private", metadata=None, source_locator=None):
