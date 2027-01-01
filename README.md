@@ -105,6 +105,38 @@ The viewer serves private blobs and thumbnails only to loopback clients.
 Media decoding also has a per-image or rendered PDF page pixel limit
 (default: 50 million), tunable with `KHONLIANG_BLOB_MAX_PIXELS` on the store.
 
+### Binary media and OCR skills
+
+With the `local` or `composite` backend, `blob_put` registers an image or PDF
+from exactly one configured filesystem path, enabled public HTTP(S) URL, or
+inline base64 input (up to 1 MiB decoded). Bytes are shared by SHA-256; a
+registration is a document in the caller's project and owner scope. Its initial
+`raw` version has no text sections. Near-duplicate pages are reported, never
+merged. If the duplicate lookup fails after registration, `blob_put` still
+succeeds and returns a `near_duplicates_error` note. Configure the allowed
+roots, URL fetch, and size limits under `blobs`.
+
+Use `blob_metadata` for provenance and extraction summaries, `blob_locate`
+for a verified read-only cache path and loopback viewer URL, and
+`blob_thumbnail` for a bounded JPEG. A private registration keeps the shared
+blob private until collection; private responses are served only to loopback
+viewer clients. `blob_search` lists registrations by metadata or searches
+current OCR sections and returns their page numbers.
+
+`doc_publish_extraction` publishes literal text in one `Page N` section per
+page. Later batches for the same raw bytes and extractor version extend or
+replace pages. `doc_extraction_get` returns the latest matching extraction or
+its requested available pages. Both skills can take a `version_id` to verify
+they target the intended raw bytes. Pinned page sections can be quoted with
+`artifact_excerpt(mode="cite")`.
+
+`blob_link` adds a registration for existing bytes. `blob_unlink` refuses held
+registrations; after the last unlink, `blob_gc` reports or collects blobs past
+the grace period (dry run by default). Unreferenced OCR text follows the same
+grace period and appears separately as `section_candidates` and
+`section_deleted`. Collection never rewrites an immutable pack containing a
+retained body.
+
 ## Phase status
 
 - **Phase 1 — scaffold** ✅ shipped (PR #1).

@@ -143,7 +143,39 @@ _DOCUMENT_STORAGE = (
            DELETE FROM doc_version_sources WHERE version_id = OLD.version_id;
        END""",
 )
-_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE)
+_BLOB_MEDIA = (
+    "ALTER TABLE blobs ADD COLUMN media_json TEXT",
+    "ALTER TABLE blobs ADD COLUMN sensitivity TEXT CHECK(sensitivity IN ('public', 'private'))",
+    "ALTER TABLE blobs ADD COLUMN orphaned_at REAL",
+    """CREATE UNIQUE INDEX idx_blobs_public_id ON blobs(substr(body_hash, 1, 24))
+       WHERE media_json IS NOT NULL""",
+    "CREATE INDEX idx_blobs_orphans ON blobs(orphaned_at) WHERE orphaned_at IS NOT NULL",
+    """CREATE TABLE blob_registrations (
+        document_id TEXT PRIMARY KEY REFERENCES documents(document_id),
+        body_hash TEXT NOT NULL REFERENCES blobs(body_hash),
+        kind TEXT NOT NULL CHECK(kind IN ('scan', 'pdf', 'map', 'photo', 'render')),
+        sensitivity TEXT NOT NULL CHECK(sensitivity IN ('public', 'private')),
+        source_json TEXT NOT NULL, metadata_json TEXT NOT NULL
+    )""",
+    "CREATE INDEX idx_blob_registrations_body ON blob_registrations(body_hash, document_id)",
+    """CREATE TABLE blob_page_hashes (
+        body_hash TEXT NOT NULL REFERENCES blobs(body_hash),
+        page INTEGER NOT NULL CHECK(page > 0), dhash TEXT NOT NULL,
+        PRIMARY KEY(body_hash, page)
+    )""",
+    # Probe the exact and one-bit neighbors of each 16-bit band. A
+    # distance <= 6 necessarily differs by <= 1 bit in at least one band.
+    *(f"CREATE INDEX idx_blob_page_hash_band_{start} ON blob_page_hashes(substr(dhash, {start}, 4))"
+      for start in (1, 5, 9, 13)),
+    "ALTER TABLE doc_versions ADD COLUMN extraction_model TEXT",
+    "ALTER TABLE doc_versions ADD COLUMN extraction_selected_at REAL",
+    """CREATE INDEX idx_doc_extraction_selected
+       ON doc_versions(document_id, raw_sha256, extractor, extractor_version, extraction_selected_at DESC)
+       WHERE extraction_selected_at IS NOT NULL""",
+    "ALTER TABLE doc_sections ADD COLUMN page_metadata_json TEXT",
+    "CREATE INDEX idx_doc_sections_body ON doc_sections(body_hash)",
+)
+_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

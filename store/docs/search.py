@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from typing import Any
@@ -83,6 +84,97 @@ def index_version(conn: sqlite3.Connection, version_id: str, previous_version_id
         conn.execute("INSERT INTO doc_fts(rowid, heading_path, body) VALUES (?, ?, ?)", (rowid, heading, body))
 
 
+def _fts_error(exc: sqlite3.OperationalError) -> None:
+    message = str(exc)
+    if (message.startswith(("fts5: syntax error", "no such column:", "no such cursor:"))
+            or message in {"unterminated string", "unknown special query"}):
+        raise DocumentResponseError("invalid", "invalid FTS5 query") from exc
+
+
+def search_blobs(
+    conn: sqlite3.Connection, *, query: str | None = None, project: str | None = None,
+    kind: str | None = None, sensitivity: str | None = None, mime: str | None = None,
+    metadata: dict | None = None, limit: int = 20, cursor: str | None = None,
+) -> dict[str, Any]:
+    """Discover registrations or rank matching head pages, with filter-bound pagination."""
+    if query is not None and (
+        not isinstance(query, str) or not query.strip() or len(query) > 1024 or "\x00" in query
+    ):
+        raise DocumentResponseError("invalid", "query must be 1–1024 characters of FTS5 syntax")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise DocumentResponseError("invalid", "limit must be between 1 and 100")
+    for value in (project, kind, sensitivity, mime):
+        if value is not None and (not isinstance(value, str) or not value.strip() or len(value) > 1024):
+            raise DocumentResponseError("invalid", "filters must be nonempty strings of at most 1024 characters")
+    if metadata is not None and not isinstance(metadata, dict):
+        raise DocumentResponseError("invalid", "metadata must be an object")
+    metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    if len(metadata_json) > 32768:
+        raise DocumentResponseError("invalid", "metadata filter is too large")
+    scope = json.dumps([query, project, kind, sensitivity, mime, metadata_json])
+    prefix = "blobs:" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ":"
+    offset = 0
+    if cursor is not None:
+        if not isinstance(cursor, str) or not cursor.startswith(prefix):
+            raise DocumentResponseError("invalid", "cursor does not match this blob search")
+        suffix = cursor[len(prefix):]
+        if not suffix.isascii() or not suffix.isdecimal() or len(suffix) > 18:
+            raise DocumentResponseError("invalid", "invalid blob search cursor")
+        offset = int(suffix)
+
+    columns = "r.body_hash, d.document_id, d.title, r.kind"
+    joins = """blob_registrations r JOIN documents d USING(document_id) JOIN blobs b USING(body_hash)"""
+    clauses, args = [], []
+    for column, value in (("d.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity),
+                          ("d.media_type", mime)):
+        if value is not None:
+            clauses.append(f"{column} = ?")
+            args.append(value)
+    if metadata:
+        clauses.append("""NOT EXISTS (
+            SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
+                SELECT 1 FROM json_each(r.metadata_json) stored
+                WHERE stored.key = wanted.key AND stored.type = wanted.type AND stored.value IS wanted.value))""")
+        # Use unescaped Unicode like the stored canonical metadata, including nested objects.
+        args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
+
+    order = "d.document_id"
+    if query is not None:
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
+            return {"hits": [], "truncated": False}
+        columns += ", d.head_version_id, s.heading, snippet(doc_fts, -1, '[', ']', '…', 16)"
+        joins += """
+            JOIN doc_versions v ON v.version_id = d.head_version_id AND v.raw_sha256 = r.body_hash
+            JOIN doc_sections s ON s.version_id = v.version_id AND s.page_metadata_json IS NOT NULL
+            JOIN doc_search_rows sr ON sr.version_id = s.version_id AND sr.ordinal = s.ordinal AND sr.active = 1
+            JOIN doc_fts ON doc_fts.rowid = sr.rowid"""
+        clauses.append("doc_fts MATCH ?")
+        args.append(query)
+        order = "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal"
+    where = "WHERE " + " AND ".join(clauses) if clauses else ""
+    try:
+        rows = conn.execute(
+            f"SELECT {columns} FROM {joins} {where} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*args, limit + 1, offset),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        _fts_error(exc)
+        raise
+    hits = []
+    for digest, doc, title, blob_kind, *match in rows[:limit]:
+        hit = {"blob_id": f"blob_{digest[:24]}", "document_id": doc, "title": title, "kind": blob_kind}
+        if match:
+            version, heading, snippet = match
+            hit.update(version_id=version, page=int(heading.removeprefix("Page ")))
+            if snippet:
+                hit["snippet"] = snippet[:320]
+        hits.append(hit)
+    result = {"hits": hits, "truncated": len(rows) > limit}
+    if result["truncated"]:
+        result["next_cursor"] = prefix + str(offset + len(hits))
+    return result
+
+
 def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
                  document_id: str | None, limit: int) -> list[dict[str, Any]]:
     try:
@@ -106,10 +198,7 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
             for doc, version, ordinal, path, digest, snippet, title in rows
         ]
     except sqlite3.OperationalError as exc:
-        message = str(exc)
-        if (message.startswith(("fts5: syntax error", "no such column:", "no such cursor:"))
-                or message in {"unterminated string", "unknown special query"}):
-            raise DocumentResponseError("invalid", "invalid FTS5 query") from exc
+        _fts_error(exc)
         raise
 
 

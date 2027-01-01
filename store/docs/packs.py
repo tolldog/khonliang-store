@@ -39,7 +39,60 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def write_pack(data_dir: Path, bodies: Mapping[str, bytes]) -> tuple[Pack, list[PackEntry]]:
+def _footer(entries: list[PackEntry]) -> bytes:
+    wire = [{"body_hash": entry.body_hash, "offset": entry.offset, "length": entry.length} for entry in entries]
+    footer = json.dumps({"version": 1, "entries": wire}, separators=(",", ":")).encode("ascii")
+    if len(footer) > _FOOTER_LIMIT:
+        raise DocumentInvalid("document pack index exceeds the v1 footer limit")
+    return footer
+
+
+def prepare_file_pack(data_dir: Path, source: Path, digest, size: int) -> tuple[Pack, list[PackEntry]]:
+    """Install a single-member pack from a private staging file, without recopying its body.
+
+    The source is consumed as a raw file, but remains a hard link to the pack
+    until the catalog caller leaves its staging directory. It can restore the
+    link if a concurrent GC unlinks the canonical name before publication.
+    """
+    entries = [PackEntry(digest.hexdigest(), 0, size)]
+    footer = _footer(entries)
+    tail = footer + _TRAILER.pack(len(footer))
+    digest = digest.copy()
+    digest.update(tail)
+    key = digest.hexdigest()
+    path = pack_path(data_dir, key)
+    pack = Pack(key, str(path), size + len(tail), size)
+    pending = source.with_name("pack-link")
+    try:
+        path.parent.mkdir(exist_ok=True)
+        _sync_directory(path.parent.parent)
+        with source.open("ab") as file:
+            if file.tell() != size:
+                raise PackIntegrityError("staged binary body changed before pack preparation")
+            file.write(tail)
+            file.flush()
+            os.fchmod(file.fileno(), 0o600)
+            os.fsync(file.fileno())
+        os.link(source, pending)
+        os.replace(pending, path)
+        _sync_directory(path.parent)
+    except OSError as exc:
+        raise TierUnavailable("cannot prepare local binary pack") from exc
+    return pack, entries
+
+
+def restore_file_pack(pack: Pack, staged: Path) -> None:
+    """Restore a prepared pack unlinked by GC before its catalog transaction."""
+    try:
+        os.link(staged, pack.path_or_uri)
+        _sync_directory(Path(pack.path_or_uri).parent)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise TierUnavailable("cannot restore prepared binary pack") from exc
+
+
+def write_pack(data_dir: Path, bodies: Mapping[str, bytes | Path]) -> tuple[Pack, list[PackEntry]]:
     """Durably install a nonempty set of members; publish SQLite rows afterwards."""
     if not bodies:
         raise DocumentInvalid("cannot create a pack without members")
@@ -51,20 +104,28 @@ def write_pack(data_dir: Path, bodies: Mapping[str, bytes]) -> tuple[Pack, list[
         _sync_directory(directory.parent)
         digest = hashlib.sha256()
         entries = []
-        wire_entries = []
         offset = 0
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".writing-", delete=False) as tmp:
             tmp_path = tmp.name
             for body_hash, data in bodies.items():
-                length = len(data)
+                if isinstance(data, Path):
+                    body_digest = hashlib.sha256()
+                    length = 0
+                    with data.open("rb") as source:
+                        while chunk := source.read(1024 * 1024):
+                            tmp.write(chunk)
+                            digest.update(chunk)
+                            body_digest.update(chunk)
+                            length += len(chunk)
+                    if body_digest.hexdigest() != body_hash:
+                        raise PackIntegrityError(f"SHA-256 mismatch for body {body_hash}")
+                else:
+                    length = len(data)
+                    tmp.write(data)
+                    digest.update(data)
                 entries.append(PackEntry(body_hash, offset, length))
-                wire_entries.append({"body_hash": body_hash, "offset": offset, "length": length})
-                tmp.write(data)
-                digest.update(data)
                 offset += length
-            footer = json.dumps({"version": 1, "entries": wire_entries}, separators=(",", ":")).encode("ascii")
-            if len(footer) > _FOOTER_LIMIT:
-                raise DocumentInvalid("document pack index exceeds the v1 footer limit")
+            footer = _footer(entries)
             trailer = _TRAILER.pack(len(footer))
             for data in (footer, trailer):
                 tmp.write(data)

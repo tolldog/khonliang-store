@@ -80,7 +80,9 @@ class FakeStorage:
         created = conn.execute("SELECT 1 FROM doc_versions WHERE version_id = ?", (version_id,)).fetchone() is None
         if created:
             raw_hash = sha256(raw).hexdigest()
-            conn.execute("INSERT INTO doc_versions VALUES (?, ?, ?, ?, ?, ?, '1', ?, 1)",
+            conn.execute("""INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_artifact_id,
+                                                     raw_sha256, extractor, extractor_version, source_locator,
+                                                     created_at) VALUES (?, ?, ?, ?, ?, ?, '1', ?, 1)""",
                          (version_id, document_id, root, raw_artifact_id or f"art_{raw_hash[:12]}",
                           raw_hash, extractor, source_locator))
             paths = {section.path: ordinal for ordinal, section in enumerate(sections)}
@@ -88,7 +90,10 @@ class FakeStorage:
                 segment = section.path[-1] if section.path else None
                 conn.execute("INSERT OR IGNORE INTO fake_bodies VALUES (?, ?)", (section.section_hash, section.body))
                 subtree_bytes = sum(len(child.body) for child in sections if child.path[:len(section.path)] == section.path)
-                conn.execute("INSERT INTO doc_sections VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+                conn.execute("""INSERT INTO doc_sections(version_id, ordinal, parent_ordinal, level, heading,
+                                                          heading_path_json, sibling_ordinal, body_hash, subtree_hash,
+                                                          body_bytes, subtree_bytes)
+                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (
                     version_id, ordinal, paths[section.path[:-1]] if segment else None,
                     segment.level if segment else 0, segment.label if segment else "",
                     json.dumps([asdict(part) for part in section.path]), segment.ordinal if segment else 0,

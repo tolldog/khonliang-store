@@ -26,6 +26,15 @@ artifacts:
   # config file. Default: store_artifacts.db next to the config.
   # db_path: data/store_artifacts.db
 
+# Binary media require the local or composite backend. Relative paths
+# resolve next to this config; the default cache is next to the database.
+blobs:
+  allowed_roots: []  # Empty refuses every path put.
+  # cache_dir: data/blob_cache
+  max_bytes: 536870912
+  url_fetch: false  # Enables direct HTTP(S) from public internet addresses only.
+  url_max_bytes: 67108864
+
 # Audit the plan and reconcile holds before enabling sweeps on existing rows.
 # Rules use case-sensitive globs; the first matching rule wins. Unmatched
 # kinds and artifacts already classified durable are never swept.

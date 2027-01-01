@@ -35,6 +35,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
 
+from store.docs import DocumentUnavailable, PackIntegrityError, TierUnavailable
 from store.docs.media import render_page
 from store.viewer.renderers import render
 from store.viewer.state import SessionRegistry
@@ -157,13 +158,18 @@ class ViewerServer:
 _LOCK = threading.Lock()
 _SERVER: Optional[ViewerServer] = None
 _BLOB_SERVER: ViewerServer | None = None
-_BLOB_PROVIDER: Callable[[str], tuple[Path, str, str] | None] | None = None
+_BlobProvider = Callable[[str], tuple[Path, str, str] | None]
+_BLOB_PROVIDER: tuple[_BlobProvider, _BlobProvider] | None = None
 
 
-def set_blob_provider(fn: Callable[[str], tuple[Path, str, str] | None]) -> None:
-    """Register a thread-safe provider returning (path, MIME type, sensitivity)."""
+def set_blob_provider(fn: _BlobProvider, *, for_remote: _BlobProvider | None = None) -> None:
+    """Register (path, MIME type, sensitivity) providers for blob HTTP requests.
+
+    An optional remote provider can reject private blobs with PermissionError
+    before creating a cache file. The server still checks returned sensitivity.
+    """
     global _BLOB_PROVIDER
-    _BLOB_PROVIDER = fn
+    _BLOB_PROVIDER = (fn, for_remote if for_remote is not None else fn)
 
 
 def blob_url(blob_id: str) -> str:
@@ -367,14 +373,23 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
         # -- helpers ---------------------------------------------------------
 
         def _serve_blob(self, blob_id: str, *, thumb_query: str | None = None) -> None:
-            provider = _BLOB_PROVIDER
-            blob = provider(blob_id) if provider is not None else None
+            providers = _BLOB_PROVIDER
+            # Check the socket peer, not user-controlled forwarding headers.
+            local = ip_address(self.client_address[0]).is_loopback
+            try:
+                blob = providers[0 if local else 1](blob_id) if providers is not None else None
+            except PermissionError:
+                self._send(403, "text/plain; charset=utf-8", b"forbidden")
+                return
+            except (DocumentUnavailable, PackIntegrityError, TierUnavailable):
+                logger.warning("cannot materialize viewer blob", exc_info=True)
+                self._send(503, "text/plain; charset=utf-8", b"blob storage unavailable")
+                return
             if blob is None:
                 self._send(404, "text/plain; charset=utf-8", b"unknown blob")
                 return
             path, mime, sensitivity = blob
-            # Check the socket peer, not user-controlled forwarding headers.
-            if sensitivity != "public" and not ip_address(self.client_address[0]).is_loopback:
+            if sensitivity != "public" and not local:
                 self._send(403, "text/plain; charset=utf-8", b"forbidden")
                 return
             if thumb_query is not None:
