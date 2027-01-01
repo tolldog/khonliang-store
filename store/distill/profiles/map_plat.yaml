@@ -1,0 +1,44 @@
+name: map_plat
+version: 1
+description: "A labeled map or plat of a tract, place, or subdivision."
+classify_hints: ["map scale","plat of","scale 1:","surveyed by","subdivision plat","north arrow"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    place_names: {type: array, items: {$ref: '#/$defs/fact'}}
+    owner_labels:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          owner: {$ref: '#/$defs/fact'}
+          section: {$ref: '#/$defs/fact'}
+          lot: {$ref: '#/$defs/fact'}
+          block: {$ref: '#/$defs/fact'}
+          position: {$ref: '#/$defs/fact'}
+    date: {$ref: '#/$defs/fact'}
+    scale: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Use only labels in the supplied text. Do not infer boundaries or positions that require viewing the image."
+examples:
+  - text: "Plat of Alder Terrace. Lot 4: Veda North. Scale 1:2400."
+    output: {"place_names":[{"value":"Alder Terrace","evidence":"Plat of Alder Terrace"}],"scale":{"value":"1:2400","evidence":"Scale 1:2400"}}

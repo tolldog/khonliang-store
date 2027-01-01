@@ -1,0 +1,50 @@
+name: will
+version: 1
+description: "A testator’s last will or codicil."
+classify_hints: ["last will","last will and testament","testator","bequeath","codicil"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    testator: {$ref: '#/$defs/fact'}
+    residence: {$ref: '#/$defs/fact'}
+    signed_date: {$ref: '#/$defs/fact'}
+    probated_date: {$ref: '#/$defs/fact'}
+    executor: {type: array, items: {$ref: '#/$defs/fact'}}
+    witnesses: {type: array, items: {$ref: '#/$defs/fact'}}
+    bequests:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          beneficiary: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+          property: {$ref: '#/$defs/fact'}
+          amount: {$ref: '#/$defs/fact'}
+          conditions: {$ref: '#/$defs/fact'}
+    children_named: {type: array, items: {$ref: '#/$defs/fact'}}
+    probate_order_book: {$ref: '#/$defs/fact'}
+    probate_order_page: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Keep each bequest with its beneficiary and stated conditions. Do not infer heirs or whether probate occurred."
+examples:
+  - text: "I, Lina Ash, name my son Jules Ash executor."
+    output: {"testator":{"value":"Lina Ash","evidence":"I, Lina Ash"},"executor":[{"value":"Jules Ash","evidence":"Jules Ash executor"}]}

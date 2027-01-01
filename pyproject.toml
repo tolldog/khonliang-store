@@ -6,6 +6,7 @@ requires-python = ">=3.11"
 dependencies = [
     "khonliang-bus-lib>=0.5.0",  # >=0.5.0 for Welcome / WelcomeEntryPoint exports
     "httpx>=0.27",
+    "jsonschema>=4.22",
     "Pillow>=11.3",
     "pymupdf>=1.24.10",
     "pyyaml>=6.0",
@@ -21,6 +22,9 @@ kh-stage = "store.cli.stage:main"
 
 [tool.setuptools.packages.find]
 include = ["store*"]
+
+[tool.setuptools.package-data]
+"store.distill" = ["profiles/*.yaml"]
 
 [build-system]
 requires = ["setuptools>=68"]

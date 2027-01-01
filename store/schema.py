@@ -175,7 +175,44 @@ _BLOB_MEDIA = (
     "ALTER TABLE doc_sections ADD COLUMN page_metadata_json TEXT",
     "CREATE INDEX idx_doc_sections_body ON doc_sections(body_hash)",
 )
-_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA)
+_TYPED_DISTILL = (
+    """CREATE INDEX idx_typed_distill_cache ON artifacts(json_extract(metadata, '$.cache_key'))
+       WHERE kind = 'distillation' AND producer = 'store-typed' AND json_valid(metadata)""",
+    """CREATE TABLE distill_fields (
+        rowid INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        document_id TEXT, version_id TEXT, page INTEGER NOT NULL, profile TEXT NOT NULL,
+        path TEXT NOT NULL, value TEXT NOT NULL, value_json TEXT NOT NULL,
+        span_start INTEGER NOT NULL, span_end INTEGER NOT NULL
+    )""",
+    "CREATE INDEX idx_distill_fields_artifact ON distill_fields(artifact_id)",
+    "CREATE INDEX idx_distill_fields_path ON distill_fields(path, profile)",
+    """CREATE VIRTUAL TABLE distill_fts USING fts5(
+        path, value, content='distill_fields', content_rowid='rowid', tokenize='unicode61'
+    )""",
+    """CREATE TRIGGER distill_fields_insert AFTER INSERT ON distill_fields BEGIN
+        INSERT INTO distill_fts(rowid, path, value) VALUES(NEW.rowid, NEW.path, NEW.value);
+    END""",
+    """CREATE TRIGGER distill_fields_delete AFTER DELETE ON distill_fields BEGIN
+        INSERT INTO distill_fts(distill_fts, rowid, path, value) VALUES('delete', OLD.rowid, OLD.path, OLD.value);
+    END""",
+    """CREATE TRIGGER distill_artifacts_delete BEFORE DELETE ON artifacts BEGIN
+        DELETE FROM distill_fields WHERE artifact_id = OLD.id;
+    END""",
+    """CREATE TABLE distill_classifications (
+        cache_key TEXT PRIMARY KEY, profile TEXT NOT NULL, confidence REAL NOT NULL
+    )""",
+    """CREATE TABLE distill_jobs (
+        job_id TEXT PRIMARY KEY, profile TEXT NOT NULL, model TEXT NOT NULL, created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE distill_job_items (
+        job_id TEXT NOT NULL REFERENCES distill_jobs(job_id), item INTEGER NOT NULL, source_json TEXT NOT NULL,
+        started_at REAL, retry_at REAL NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0,
+        artifact_id TEXT, error_json TEXT, PRIMARY KEY(job_id, item)
+    )""",
+    """CREATE INDEX idx_distill_job_items_pending ON distill_job_items(retry_at, job_id, item)
+       WHERE artifact_id IS NULL AND error_json IS NULL""",
+)
+_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

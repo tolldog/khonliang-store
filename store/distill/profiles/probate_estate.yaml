@@ -1,0 +1,64 @@
+name: probate_estate
+version: 1
+description: "Estate administration, probate files, claims, and inventories."
+classify_hints: ["estate of","letters of administration","administrator","inventory and appraisement","estate claims"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    decedent: {$ref: '#/$defs/fact'}
+    death_date: {$ref: '#/$defs/fact'}
+    death_place: {$ref: '#/$defs/fact'}
+    administrator: {type: array, items: {$ref: '#/$defs/fact'}}
+    executor: {type: array, items: {$ref: '#/$defs/fact'}}
+    heirs:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+    claims:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          claimant: {$ref: '#/$defs/fact'}
+          amount: {$ref: '#/$defs/fact'}
+          basis: {$ref: '#/$defs/fact'}
+    inventory_items:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          item: {$ref: '#/$defs/fact'}
+          quantity: {$ref: '#/$defs/fact'}
+          appraised_value: {$ref: '#/$defs/fact'}
+    court: {$ref: '#/$defs/fact'}
+    court_term: {$ref: '#/$defs/fact'}
+    case_number: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Distinguish the decedent, fiduciaries, heirs, and creditors. Keep each claim and inventory item separate."
+examples:
+  - text: "In the estate of Aven Moss, Cora Vale was appointed administrator."
+    output: {"decedent":{"value":"Aven Moss","evidence":"estate of Aven Moss"},"administrator":[{"value":"Cora Vale","evidence":"Cora Vale was appointed administrator"}]}

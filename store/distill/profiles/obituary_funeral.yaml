@@ -1,0 +1,70 @@
+name: obituary_funeral
+version: 1
+description: "An obituary, funeral notice, or burial record."
+classify_hints: ["survived by","preceded in death","funeral home","obituary","interment","pallbearers"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    decedent: {$ref: '#/$defs/fact'}
+    birth_date: {$ref: '#/$defs/fact'}
+    birth_place: {$ref: '#/$defs/fact'}
+    death_date: {$ref: '#/$defs/fact'}
+    death_place: {$ref: '#/$defs/fact'}
+    age: {$ref: '#/$defs/fact'}
+    parents: {type: array, items: {$ref: '#/$defs/fact'}}
+    spouses: {type: array, items: {$ref: '#/$defs/fact'}}
+    children:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          residence: {$ref: '#/$defs/fact'}
+    siblings:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          residence: {$ref: '#/$defs/fact'}
+    predeceased:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+    church: {$ref: '#/$defs/fact'}
+    funeral_date: {$ref: '#/$defs/fact'}
+    funeral_place: {$ref: '#/$defs/fact'}
+    burial_place: {$ref: '#/$defs/fact'}
+    burial_date: {$ref: '#/$defs/fact'}
+    funeral_home: {$ref: '#/$defs/fact'}
+    newspaper: {$ref: '#/$defs/fact'}
+    publication_date: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Separate survivors and people predeceased. Keep each relative’s residence with that relative; distinguish death, funeral, burial, and publication."
+examples:
+  - text: "Mira Bell was survived by her daughter, Wren Bell of Pine Bend."
+    output: {"children":[{"name":{"value":"Wren Bell","evidence":"her daughter, Wren Bell"},"residence":{"value":"Pine Bend","evidence":"Wren Bell of Pine Bend"}}]}

@@ -60,6 +60,7 @@ from store.artifacts import (
     operator_import_signature, parse_timestamp, skill_artifact_result,
 )
 from store.composite import CompositeArtifactBackend
+from store.distill.client import DistillConfig
 from store.docs import DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
 from store.docs.blobs import BlobConfig, BlobStore
 from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
@@ -334,6 +335,17 @@ class StoreAgent(BaseAgent):
             self._lifecycle_policy, self._maintenance_interval = None, 0
         self._maintenance_stop = asyncio.Event()
         self._maintenance_task: asyncio.Task[None] | None = None
+        config_dir = Path(self.config_path).resolve().parent if self.config_path else Path.cwd()
+        self._distill_config_error = None
+        try:
+            self._distill_config = DistillConfig.from_section(config.get("distill"), config_dir)
+        except ValueError as exc:
+            self._distill_config = None
+            self._distill_config_error = str(exc)
+            logger.warning("invalid Store distill config: %s", exc)
+        self._distill_wake = asyncio.Event()
+        self._distill_stopping = False
+        self._distill_task: asyncio.Task[None] | None = None
         self._backend: ArtifactBackend = _build_backend(
             config_path=self.config_path,
             bus_url=self.bus_url,
@@ -379,9 +391,62 @@ class StoreAgent(BaseAgent):
                 self._maintenance_stop.clear()
                 self._maintenance_task = asyncio.create_task(self._scheduled_maintenance())
         try:
+            self._kick_distill_worker()
             await super().start()
         finally:
+            await self._stop_distill_worker()
             await self._stop_maintenance()
+
+    def _kick_distill_worker(self) -> None:
+        local = self._local_authority()
+        if self._distill_stopping or local is None or self._distill_config is None:
+            return
+        self._distill_wake.set()
+        if self._distill_task is None or self._distill_task.done():
+            self._distill_task = asyncio.create_task(self._distill_worker(local, self._distill_config))
+
+    async def _distill_worker(self, local: LocalArtifactStore, config: DistillConfig) -> None:
+        while not self._distill_stopping:
+            self._distill_wake.clear()
+            item = {}
+            try:
+                item = await local.distill_job_next()
+                if "error" in item:
+                    logger.warning("could not read pending distill jobs: %s", item["error"]["message"])
+                    return
+                if self._distill_stopping:
+                    return
+                if "request" not in item:
+                    try:
+                        await asyncio.wait_for(self._distill_wake.wait(), item.get("retry_in"))
+                    except TimeoutError:
+                        pass
+                    continue
+                result = await local.distill_typed(config, item["request"], queue="batch")
+                saved = await local.distill_job_finish(item, result)
+            except Exception as exc:  # noqa: BLE001
+                # An unexpected error must not strand a known item or surface model data in logs.
+                logger.error("unexpected typed distill worker error: %s", type(exc).__name__)
+                if "request" not in item:
+                    return
+                try:
+                    saved = await local.distill_job_finish(
+                        item, artifact_error("internal", "unexpected typed distill worker error"),
+                    )
+                except Exception as save_exc:  # noqa: BLE001
+                    logger.error("could not record typed distill worker error: %s", type(save_exc).__name__)
+                    return
+            if "error" in saved:
+                logger.warning("could not record distill job progress: %s", saved["error"]["message"])
+                return
+
+    async def _stop_distill_worker(self) -> None:
+        self._distill_stopping = True
+        self._distill_wake.set()
+        if self._distill_task is not None:
+            # Finish the current item before the Store connection is closed.
+            await self._distill_task
+            self._distill_task = None
 
     async def _scheduled_maintenance(self) -> None:
         policy = self._lifecycle_policy
@@ -426,6 +491,7 @@ class StoreAgent(BaseAgent):
         backends), so we can call it directly without dynamic
         lookup or shape guessing.
         """
+        await self._stop_distill_worker()
         await self._stop_maintenance()
         try:
             await self._backend.close()
@@ -670,13 +736,33 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "artifact_distill",
-                "Persist or reuse a deterministic bounded digest of a Store artifact.",
-                {"id": {"type": "string", "required": True}, **_distill_parameters(4000)},
+                "Persist or reuse a brief artifact digest or an evidence-verified typed record.",
+                {"id": {"type": "string", "description": "Required when profile is absent, null, or brief."},
+                 **_distill_parameters(4000), **_typed_distill_parameters(),
+                 "profile": {"default": "brief", "description": "A profile name, auto, brief, or null (brief)."}},
             ),
             Skill(
                 "artifact_distill_many",
                 "Persist a bounded handoff digest of several Store artifacts in the supplied order.",
                 {"ids": {"type": "array", "required": True}, **_distill_parameters(8000)},
+            ),
+            Skill(
+                "distill_many",
+                "Queue a persisted typed-distill job for artifact IDs, extracted pages, or project document search hits.",
+                {**_typed_distill_parameters(), "profile": {"type": "string", "required": True},
+                 "ids": {"type": "array"}, "query": {"type": "string"}, "project": {"type": "string"}},
+            ),
+            Skill(
+                "distill_status",
+                "Read progress, artifact IDs and per-item errors for a typed-distill job.",
+                {"job_id": {"type": "string", "required": True}},
+            ),
+            Skill(
+                "distill_search",
+                "Find verified distill fields by dotted path, value substring, FTS5 expression, profile or project.",
+                {"query": {"type": "string"}, "field": {"type": "string"}, "value": {"type": "string"},
+                 "profile": {"type": "string"}, "project": {"type": "string"},
+                 "limit": {"type": "integer", "default": 20}},
             ),
             Skill(
                 "store_maintenance",
@@ -1173,9 +1259,46 @@ class StoreAgent(BaseAgent):
         if local is None:
             return _authority_unavailable()
         try:
-            return await local.distill(_required_string(args, "id"), **_distill_args(args, 4000))
+            profile = args.get("profile")
+            if profile not in (None, "brief"):
+                if self._distill_config is None:
+                    return artifact_error("invalid", self._distill_config_error)
+                return await local.distill_typed(self._distill_config, args)
+            aid = _required_string(args, "id")
+            if any(args.get(key) is not None for key in ("document_id", "blob_id", "version_id", "page", "pages", "model")):
+                return artifact_error("invalid", "document, blob, page and model selectors require a typed profile")
+            return await local.distill(aid, **_distill_args(args, 4000))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
+
+    @handler("distill_many")
+    async def handle_distill_many(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        if self._distill_config is None:
+            return artifact_error("invalid", self._distill_config_error)
+        job = await local.distill_job_create(self._distill_config, args)
+        if "error" not in job:
+            self._kick_distill_worker()
+        return job
+
+    @handler("distill_status")
+    async def handle_distill_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        try:
+            return await local.distill_job_status(_required_string(args, "job_id"))
+        except ValueError as exc:
+            return artifact_error("invalid", str(exc))
+
+    @handler("distill_search")
+    async def handle_distill_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return _authority_unavailable()
+        return await local.distill_search(args)
 
     @handler("artifact_distill_many")
     async def handle_artifact_distill_many(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1740,6 +1863,14 @@ def _document_create_callback(document: Any, content: str):
 
 def _authority_unavailable() -> dict[str, Any]:
     return artifact_error("unavailable", "artifact operation requires a local or composite Store backend")
+
+
+def _typed_distill_parameters() -> dict[str, Any]:
+    return {
+        "document_id": {"type": "string"}, "version_id": {"type": "string"},
+        "blob_id": {"type": "string"}, "pages": {"type": "array"}, "page": {"type": "integer"},
+        "model": {"type": "string"},
+    }
 
 
 def _distill_parameters(default_chars: int) -> dict[str, Any]:

@@ -1,0 +1,78 @@
+name: military
+version: 1
+description: "Military enlistment, discharge, unit roster, or service biography."
+classify_hints: ["army","navy","enlisted","honorable discharge","campaign stars","service number","br. stars","eame","asiatic-pacific"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    name: {$ref: '#/$defs/fact'}
+    serial_number: {$ref: '#/$defs/fact'}
+    branch: {$ref: '#/$defs/fact'}
+    unit: {type: array, items: {$ref: '#/$defs/fact'}}
+    dates:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          event: {$ref: '#/$defs/fact'}
+          date: {$ref: '#/$defs/fact'}
+    places:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          event: {$ref: '#/$defs/fact'}
+          place: {$ref: '#/$defs/fact'}
+    rank: {type: array, items: {$ref: '#/$defs/fact'}}
+    campaigns: {type: array, items: {$ref: '#/$defs/fact'}}
+    decorations_awards:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          count: {$ref: '#/$defs/fact'}
+          theater_ribbon: {$ref: '#/$defs/fact'}
+    wounds: {type: array, items: {$ref: '#/$defs/fact'}}
+    separation:
+      type: object
+      additionalProperties: false
+      properties:
+        date: {$ref: '#/$defs/fact'}
+        place: {$ref: '#/$defs/fact'}
+        type: {$ref: '#/$defs/fact'}
+    enlistment:
+      type: object
+      additionalProperties: false
+      properties:
+        date: {$ref: '#/$defs/fact'}
+        place: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Distinguish enlistment from induction and discharge. In WWII service bios, expand AP as Asiatic-Pacific ribbon, PL as Philippine Liberation, GCM as Good Conduct Medal, ETO as European Theater of Operations, and EAME as European-African-Middle Eastern campaign ribbon. “3 Br. Stars” means three bronze campaign/service stars on a theater ribbon, NOT the Bronze Star Medal unless written “Bronze Star Medal.” Preserve the abbreviation verbatim in evidence."
+value_rules:
+  - value_pattern: 'Bronze Star Medal'
+    evidence_must_match: 'Bronze Star( Medal)?\b(?!s)'
+examples:
+  - text: "Hazel Venn served in the Army. AP, 3 Br. Stars."
+    output: {"decorations_awards":[{"name":{"value":"three bronze campaign stars","evidence":"3 Br. Stars"},"theater_ribbon":{"value":"Asiatic-Pacific ribbon","evidence":"AP, 3 Br. Stars"}}]}

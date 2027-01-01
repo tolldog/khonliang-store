@@ -163,6 +163,76 @@ grace period and appears separately as `section_candidates` and
 `section_deleted`. Collection never rewrites an immutable pack containing a
 retained body.
 
+## Typed distill
+
+Requires the `local` or `composite` backend. With `profile` omitted, `null`,
+or `brief`, `artifact_distill` requires `id` and returns its existing
+deterministic artifact digest. `artifact_distill_many` is likewise unchanged.
+For an evidence-backed record, use a named profile or `auto`.
+
+| Skill | Arguments |
+| --- | --- |
+| `artifact_distill` | Exactly one of `id`, `document_id`, or `blob_id`. Typed options: `profile`, `version_id` (with `document_id`), `page` or `pages`, `purpose`, `model`, and `cache` (default `true`). |
+| `distill_many` | `profile` (required), `model` (optional), and one of `ids`, `document_id` or `blob_id` (optionally with `page` or `pages`), or `query` plus `project`. A document batch may pin `version_id`. Returns `job_id` and the number of `items`. |
+| `distill_status` | `job_id`. Returns totals, progress, and each item's source, status, artifact ID or error. Unfinished items resume when the Store agent restarts. |
+| `distill_search` | `query` (FTS5 expression), `field` (dotted path), `value` (case-insensitive substring), `profile`, `project`, `limit` (default 20, max 100). Filters combine with AND. An array does not add an index to a search path: e.g. `field=grantees.name`, `value=Reed`. |
+
+Built-in profiles: `deed`, `will`, `probate_estate`, `court_case`,
+`obituary_funeral`, `military`, `census`, `county_history_bio`, `directory_atlas`,
+`map_plat`, and `generic`. `auto` tries distinct keyword matches first, then
+uses the classifier model for ties or no matches, returning a profile and confidence.
+
+For documents and blobs, Store reads selected `Page N` sections from the
+current extraction unless a document version is pinned. Raw text artifacts
+are page 1. A batch processes one item at a time in the dispatcher's `batch`
+queue, with one item per selected document page or indexed search hit.
+Synchronous requests use the `default` queue. If the dispatcher is temporarily
+unavailable, the batch item remains pending with a `retry_at` timestamp. Other
+ready items can run while it backs off, up to ten minutes between attempts.
+
+Each non-null fact includes its value, the source quote, and `{page, start,
+end}` offsets into that page's text (zero-based characters, exclusive end).
+The span proves the provenance of the quote for each value. Quotes must match
+whole words or a whole number, allowing only whitespace and case differences.
+The profile guides how the model normalizes values; Store checks that
+normalization only where the profile declares a `value_rules` check. Facts
+that cannot be verified become null and are listed with `path` and `reason`
+in `dropped_fields`. The final record must pass the profile schema. The digest
+uses verified fields only, and `needs_review` is true if any selected OCR page
+is flagged. Field search returns the stored artifact, document and version IDs,
+page, path, value, and span.
+
+Typed results are saved as `distillation` artifacts. Store reuses results on
+the same content version, page set, profile version, and model, with
+`cached: true` on reuse. Use `cache: false` to force extraction, including when
+changing only `purpose`.
+
+```yaml
+distill:
+  dispatcher_url: http://127.0.0.1:8790
+  model: qwen2.5:7b
+  classifier_model: null  # defaults to the configured model
+  timeout_s: 120
+  profile_dirs: []        # paths relative to the Store config file
+```
+
+For privacy, Store refuses non-loopback dispatcher addresses and restricts
+dispatch to local engines. `qwen2.5:7b` is the default because it supports
+schema-constrained extraction and a quantized 7B model leaves more room for
+OCR context on an 11 GB GPU than the larger alternatives.
+
+Site-local `.yaml` or `.yml` profiles declare `name`, `version`, `description`,
+`classify_hints` (keywords or `re:`-prefixed regular expressions), `schema`
+(JSON Schema), a concise `prompt`, and `examples` with `text` and `output`.
+An optional `value_rules` list pairs a `value_pattern` with an
+`evidence_must_match` regular expression. Both patterns are case-insensitive;
+when the first matches a value, the second must match its source quote.
+A fact schema should allow null or an object with `value`, `evidence`, and
+`span`; omit `span` from examples because Store derives it. A same-named
+profile replaces an existing one only with `override: true`. Increment
+`version` when changing the schema, prompt, rules, or examples to invalidate
+old records lazily.
+
 ## Phase status
 
 - **Phase 1 — scaffold** ✅ shipped (PR #1).
