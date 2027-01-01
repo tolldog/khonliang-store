@@ -47,6 +47,8 @@ import os
 import re
 import sys
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Optional, Tuple
 
 import yaml
@@ -57,11 +59,14 @@ from store.artifacts import (
     operator_import_signature, parse_timestamp, skill_artifact_result,
 )
 from store.composite import CompositeArtifactBackend
+from store.docs import DocumentError, DocumentInvalid, DocumentNotFound
+from store.docs.blobs import BlobConfig, BlobStore
 from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
-from store.docs.search import index_version, search
+from store.docs.search import index_version, search, search_blobs
 from store.lifecycle import LifecyclePolicy, parse_policy
 from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
+from store.viewer.server import blob_url, set_blob_provider
 
 logger = logging.getLogger(__name__)
 
@@ -181,6 +186,68 @@ def _parse_lifecycle_config(section: Any) -> tuple[LifecyclePolicy, float]:
     return parse_policy(section), float(schedule)
 
 
+def _parse_blob_config(section: Any, config_path: str) -> BlobConfig:
+    if section is None:
+        return BlobConfig()
+    if not isinstance(section, dict):
+        raise ValueError("blobs must be a mapping")
+    directory = Path(config_path).resolve().parent if config_path else Path.cwd()
+
+    def absolute(value: Any, key: str) -> Path:
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"blobs.{key} paths must be nonempty strings")
+        return (directory / Path(value).expanduser()).resolve()
+
+    roots = section.get("allowed_roots", [])
+    if not isinstance(roots, list):
+        raise ValueError("blobs.allowed_roots must be a list")
+    defaults = BlobConfig()
+    toggled = section.get("url_fetch", defaults.url_fetch)
+    if type(toggled) is not bool:
+        raise ValueError("blobs.url_fetch must be a boolean")
+    sizes = {key: section.get(key, getattr(defaults, key)) for key in ("max_bytes", "url_max_bytes")}
+    for key, value in sizes.items():
+        if type(value) is not int or not 1 <= value < 2**63:
+            raise ValueError(f"blobs.{key} must be a positive byte count")
+    cache = section.get("cache_dir")
+    return BlobConfig(allowed_roots=tuple(absolute(root, "allowed_roots") for root in roots),
+                      cache_dir=absolute(cache, "cache_dir") if cache is not None else None,
+                      url_fetch=toggled, **sizes)
+
+
+def _blob_skills() -> list[Skill]:
+    string, obj = {"type": "string"}, {"type": "object"}
+    required_string = {**string, "required": True}
+    registration = {
+        "project": required_string, "owner": required_string, "title": required_string, "kind": required_string,
+        "source": obj, "sensitivity": {**string, "default": "private"}, "metadata": obj, "source_locator": string,
+    }
+    identifier = {"blob_id": required_string}
+    selector = {"blob_id": string, "document_id": string}
+    extraction = {**selector, "extractor": required_string, "extractor_version": required_string}
+    specs = [
+        ("blob_put", "Register an image or PDF from exactly one allowed path, HTTP(S) URL or base64 body.",
+         {**registration, "path": string, "url": string, "content_b64": string}),
+        ("blob_metadata", "Read blob media information, registrations and current extraction summaries.", identifier),
+        ("blob_locate", "Materialize a verified local blob file by blob_id or document_id; optionally pin version_id.",
+         {**selector, "version_id": string}),
+        ("blob_thumbnail", "Render one image or PDF page as a bounded JPEG.",
+         {**identifier, "page": {"type": "integer", "default": 1}, "max_px": {"type": "integer", "default": 512}}),
+        ("blob_search", "List matching registrations or search OCR head pages with FTS5.",
+         {"query": string, "project": string, "kind": string, "sensitivity": string, "mime": string,
+          "metadata": obj, "cursor": string, "limit": {"type": "integer", "default": 20}}),
+        ("blob_link", "Register an additional document for existing blob bytes.", {**identifier, **registration}),
+        ("blob_unlink", "Remove one registration and its unheld versions.", {"document_id": required_string}),
+        ("blob_gc", "Report or collect orphaned blobs past their grace period.",
+         {"dry_run": {"type": "boolean", "default": True}, "grace_seconds": {"type": "integer", "default": 604800}}),
+        ("doc_publish_extraction", "Publish or accumulate OCR pages for one blob registration.",
+         {**extraction, "model": required_string, "pages": {"type": "list", "required": True}}),
+        ("doc_extraction_get", "Read previously published OCR pages for the extractor and version.",
+         {**extraction, "pages": {"type": "list"}}),
+    ]
+    return [Skill(name, description, args) for name, description, args in specs]
+
+
 def _resolve_db_path(db_path: Optional[str], config_path: str) -> str:
     """Pick a sensible default if ``db_path`` is unset.
 
@@ -277,6 +344,13 @@ class StoreAgent(BaseAgent):
             )
             viewer_host = None
         self._viewer_host: Optional[str] = viewer_host
+        try:
+            blob_config = _parse_blob_config(config.get("blobs"), self.config_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("invalid Store blob config in %s: %s", self.config_path, exc)
+            blob_config = BlobConfig()
+        self._blobs = BlobStore(blob_config)
+        set_blob_provider(self._provide_blob)
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).
@@ -356,6 +430,7 @@ class StoreAgent(BaseAgent):
 
     def register_skills(self) -> list[Skill]:
         return [
+            *_blob_skills(),
             Skill(
                 "artifact_list",
                 "List artifact metadata. Filters: session_id, kind, "
@@ -834,6 +909,86 @@ class StoreAgent(BaseAgent):
             return error_response(exc.code, str(exc), budget)
         except ValueError as exc:
             return error_response("invalid", str(exc), budget)
+
+    def _provide_blob(self, blob_id: str) -> tuple[Path, str, str] | None:
+        local = self._local_authority()
+        if local is None:
+            return None
+        with local._lock:
+            try:
+                path, _, _, mime, sensitivity = self._blobs.materialize(local._connect(), blob_id)
+            except (DocumentInvalid, DocumentNotFound):
+                return None
+            return path, mime, sensitivity
+
+    async def _blob_call(self, operation, args: dict[str, Any], *, stage_input: bool = False) -> dict[str, Any]:
+        local = self._local_authority()
+        if local is None:
+            return artifact_error("unavailable", "binary blobs require local Store")
+
+        @contextmanager
+        def connection():
+            with local._lock:
+                yield local._connect()
+
+        def run() -> dict[str, Any]:
+            try:
+                if stage_input:
+                    return operation(connection, **args)
+                with connection() as conn:
+                    return operation(conn, **args)
+            except (DocumentError, DocumentResponseError) as exc:
+                raise _AuthorityError(exc.code, str(exc)) from exc
+            except OSError as exc:
+                raise _AuthorityError("unavailable", "local blob storage error") from exc
+
+        return await local._run_authority(run)
+
+    @handler("blob_put")
+    async def handle_blob_put(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.put, args, stage_input=True)
+
+    @handler("blob_metadata")
+    async def handle_blob_metadata(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.metadata, args)
+
+    @handler("blob_locate")
+    async def handle_blob_locate(self, args: dict[str, Any]) -> dict[str, Any]:
+        result = await self._blob_call(self._blobs.locate, args)
+        if "error" not in result:
+            try:
+                result["url"] = await asyncio.to_thread(blob_url, result["blob_id"])
+            except (OSError, RuntimeError):
+                return artifact_error("unavailable", "cannot start blob viewer")
+        return result
+
+    @handler("blob_thumbnail")
+    async def handle_blob_thumbnail(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.thumbnail, args)
+
+    @handler("blob_search")
+    async def handle_blob_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(search_blobs, args)
+
+    @handler("blob_link")
+    async def handle_blob_link(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.link, args)
+
+    @handler("blob_unlink")
+    async def handle_blob_unlink(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.unlink, args)
+
+    @handler("blob_gc")
+    async def handle_blob_gc(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.gc, args)
+
+    @handler("doc_publish_extraction")
+    async def handle_doc_publish_extraction(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.publish, args)
+
+    @handler("doc_extraction_get")
+    async def handle_doc_extraction_get(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._blob_call(self._blobs.extraction, args)
 
     # -- artifact write skill ---------------------------------------------
 

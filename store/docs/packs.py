@@ -39,7 +39,7 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def write_pack(data_dir: Path, bodies: Mapping[str, bytes]) -> tuple[Pack, list[PackEntry]]:
+def write_pack(data_dir: Path, bodies: Mapping[str, bytes | Path]) -> tuple[Pack, list[PackEntry]]:
     """Durably install a nonempty set of members; publish SQLite rows afterwards."""
     if not bodies:
         raise DocumentInvalid("cannot create a pack without members")
@@ -56,11 +56,23 @@ def write_pack(data_dir: Path, bodies: Mapping[str, bytes]) -> tuple[Pack, list[
         with tempfile.NamedTemporaryFile(dir=directory, prefix=".writing-", delete=False) as tmp:
             tmp_path = tmp.name
             for body_hash, data in bodies.items():
-                length = len(data)
+                if isinstance(data, Path):
+                    body_digest = hashlib.sha256()
+                    length = 0
+                    with data.open("rb") as source:
+                        while chunk := source.read(1024 * 1024):
+                            tmp.write(chunk)
+                            digest.update(chunk)
+                            body_digest.update(chunk)
+                            length += len(chunk)
+                    if body_digest.hexdigest() != body_hash:
+                        raise PackIntegrityError(f"SHA-256 mismatch for body {body_hash}")
+                else:
+                    length = len(data)
+                    tmp.write(data)
+                    digest.update(data)
                 entries.append(PackEntry(body_hash, offset, length))
                 wire_entries.append({"body_hash": body_hash, "offset": offset, "length": length})
-                tmp.write(data)
-                digest.update(data)
                 offset += length
             footer = json.dumps({"version": 1, "entries": wire_entries}, separators=(",", ":")).encode("ascii")
             if len(footer) > _FOOTER_LIMIT:

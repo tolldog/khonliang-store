@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, BinaryIO, TypedDict
 
 from . import (
     DocumentConflict,
@@ -178,6 +179,8 @@ def ingest_text(
                     break
         else:
             document_id = identity[0]
+            if conn.execute("SELECT 1 FROM blob_registrations WHERE document_id = ?", (document_id,)).fetchone():
+                raise DocumentConflict("source locator belongs to a binary registration")
             row = conn.execute(
                 "SELECT head_version_id FROM documents WHERE document_id = ? AND project = ? AND owner = ?",
                 (document_id, project, owner),
@@ -268,9 +271,15 @@ def _store_bodies(
         else:
             if present != section.body:
                 raise PackIntegrityError(f"body hash collision for {key}")
-    if not missing:
-        return
-    pack, entries = write_pack(_data_dir(conn, data_dir), missing)
+    if missing:
+        store_pack_bodies(conn, data_dir, missing, now)
+
+
+def store_pack_bodies(
+    conn: sqlite3.Connection, data_dir: str | Path | None, bodies: dict[str, bytes | Path], now: float,
+) -> None:
+    """Install previously absent bodies and publish placement in the current transaction."""
+    pack, entries = write_pack(_data_dir(conn, data_dir), bodies)
     conn.execute(
         """INSERT INTO packs(pack_key, tier, path_or_uri, size, footer_offset, created_at)
            VALUES (?, 'local', ?, ?, ?, ?)""",
@@ -312,8 +321,7 @@ def _store_sections(conn: sqlite3.Connection, version_id: str, sections: tuple[M
     )
 
 
-def read_body(conn: sqlite3.Connection, body_hash: str) -> bytes:
-    """Read and hash-check exactly one local body span, independently of its footer."""
+def _body_span(conn: sqlite3.Connection, body_hash: str) -> tuple[Pack, int, int]:
     row = conn.execute(
         """SELECT b.size, b.codec, l.pack_key, l.offset, l.length, p.path_or_uri, p.size, p.footer_offset
            FROM blobs b LEFT JOIN blob_locations l ON b.body_hash = l.body_hash AND l.tier = 'local'
@@ -331,10 +339,37 @@ def read_body(conn: sqlite3.Connection, body_hash: str) -> bytes:
         or not 0 <= offset <= offset + length <= footer_offset < pack_size
     ):
         raise PackIntegrityError(f"invalid location for body {body_hash}")
-    data = LOCAL_TIER.read_range(Pack(key, path, pack_size, footer_offset), offset, length)
+    return Pack(key, path, pack_size, footer_offset), offset, length
+
+
+def read_body(conn: sqlite3.Connection, body_hash: str) -> bytes:
+    """Read and hash-check exactly one local body span, independently of its footer."""
+    data = LOCAL_TIER.read_range(*_body_span(conn, body_hash))
     if hashlib.sha256(data).hexdigest() != body_hash:
         raise PackIntegrityError(f"SHA-256 mismatch for body {body_hash}")
     return data
+
+
+def copy_body(conn: sqlite3.Connection, body_hash: str, destination: BinaryIO) -> None:
+    """Stream and verify one local body; caller publishes the destination only on success."""
+    pack, offset, remaining = _body_span(conn, body_hash)
+    digest = hashlib.sha256()
+    try:
+        with open(pack.path_or_uri, "rb") as source:
+            if os.fstat(source.fileno()).st_size != pack.size:
+                raise PackIntegrityError(f"wrong size for pack {pack.key}")
+            source.seek(offset)
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise PackIntegrityError(f"short body span for {body_hash}")
+                destination.write(chunk)
+                digest.update(chunk)
+                remaining -= len(chunk)
+    except OSError as exc:
+        raise TierUnavailable("cannot copy local body") from exc
+    if digest.hexdigest() != body_hash:
+        raise PackIntegrityError(f"SHA-256 mismatch for body {body_hash}")
 
 
 def resolve_head(conn: sqlite3.Connection, document_id: str) -> str:
@@ -360,7 +395,10 @@ def manifest(conn: sqlite3.Connection, version_id: str) -> list[dict]:
         row = dict(zip(fields, record))
         row["heading_path"] = json.loads(row.pop("heading_path_json"))
         rows.append(row)
-    if not rows:
+    if not rows and conn.execute(
+        """SELECT 1 FROM doc_versions JOIN blob_registrations USING(document_id)
+           WHERE version_id = ? AND extractor = 'raw' AND extractor_version = '1'""", (version_id,),
+    ).fetchone() is None:
         raise DocumentNotFound("document version manifest not found")
     return rows
 
@@ -394,7 +432,8 @@ def referenced_blobs(conn: sqlite3.Connection) -> set[str]:
     callers must also honor the sweep grace period and drain pinned readers.
     """
     return {row[0] for row in conn.execute(
-        "SELECT DISTINCT body_hash FROM doc_sections JOIN doc_versions USING (version_id)",
+        """SELECT body_hash FROM doc_sections JOIN doc_versions USING (version_id)
+           UNION SELECT body_hash FROM blob_registrations""",
     )}
 
 

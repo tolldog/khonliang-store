@@ -20,6 +20,19 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def test_streamed_body_has_identical_pack_and_checks_digest(tmp_path):
+    data = (b"page-data\x00" * 200_000) + b"final"
+    source = tmp_path / "body"
+    source.write_bytes(data)
+    by_path, entries = write_pack(tmp_path, {digest(data): source})
+    by_bytes, _ = write_pack(tmp_path, {digest(data): data})
+    assert by_path == by_bytes
+    assert read_footer(by_path) == entries
+    assert LocalTier().read_range(by_path, entries[0].offset, entries[0].length) == data
+    with pytest.raises(PackIntegrityError, match="SHA-256 mismatch"):
+        write_pack(tmp_path, {digest(b"other body"): source})
+
+
 def test_pack_layout_and_exact_ranges(tmp_path, monkeypatch):
     bodies = {digest(b""): b"", digest(b"hello"): b"hello", digest(b"world!"): b"world!"}
     pack, entries = write_pack(tmp_path, bodies)
