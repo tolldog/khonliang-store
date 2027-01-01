@@ -1,3 +1,4 @@
+import re
 import asyncio
 import base64
 from dataclasses import replace
@@ -72,7 +73,7 @@ async def test_evidence_cache_search_and_explicit_profile_override(distill, monk
     aid = await artifact(harness, text)
     original = Path(registry.__file__).with_name("profiles").joinpath("deed.yaml").read_text(encoding="utf-8")
     override = tmp / "profiles" / "deed.yaml"
-    override.write_text("override: true\n" + original.replace("version: 2", "version: 1"), encoding="utf-8")
+    override.write_text("override: true\n" + re.sub(r"(?m)^version: \d+$", "version: 1", original), encoding="utf-8")
     calls = dispatcher(monkeypatch, local, lambda _: {"grantees": [{"name": fact("Thea Toll", "thea TOLL")}],
                                                      "consideration": fact("$100")})
     args = {"id": aid, "profile": "deed"}
