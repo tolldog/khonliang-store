@@ -1,5 +1,5 @@
 name: census
-version: 1
+version: 2
 description: "A census or household enumeration schedule."
 classify_hints: ["enumeration district","household","enumerated","census","head of household"]
 schema:

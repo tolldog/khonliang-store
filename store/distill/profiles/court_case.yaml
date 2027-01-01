@@ -1,5 +1,5 @@
 name: court_case
-version: 1
+version: 2
 description: "Court dockets, pleadings, cases, or orders outside estate administration."
 classify_hints: ["plaintiff","defendant","subpoena","docket","circuit court","case no."]
 schema:

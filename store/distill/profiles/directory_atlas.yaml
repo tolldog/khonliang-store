@@ -1,5 +1,5 @@
 name: directory_atlas
-version: 1
+version: 2
 description: "A directory listing or an atlas plate identifying residents, addresses, or parcels."
 classify_hints: ["city directory","business directory","atlas plate","directory of","plat atlas"]
 schema:

@@ -1,4 +1,5 @@
 import pytest
+from jsonschema import Draft202012Validator
 
 from store.distill.client import DistillError, loopback_endpoint
 from store.distill.evidence import Page, digest, verify
@@ -10,9 +11,25 @@ def test_builtin_examples_are_grounded_in_their_synthetic_sources():
     assert set(profiles) == {"deed", "will", "probate_estate", "court_case", "obituary_funeral", "military",
                              "census", "county_history_bio", "directory_atlas", "map_plat", "generic"}
     for profile in profiles.values():
+        assert profile.version == 2
         for example in profile.examples:
             _, dropped = verify(example["output"], [Page(1, example["text"])], profile)
             assert dropped == [], profile.name
+
+
+def test_model_schema_requires_nested_fields_but_accepts_null_facts():
+    schema = load_profiles()["military"].model_schema
+    validator = Draft202012Validator(schema)
+    record = {
+        key: (None if "$ref" in field else [] if field.get("type") == "array" else dict.fromkeys(field["properties"]))
+        for key, field in schema["properties"].items()
+    }
+    record["decorations_awards"] = [{"name": {"value": "Good Conduct Medal", "evidence": "GCM"},
+                                     "count": None, "theater_ribbon": None}]
+    assert validator.is_valid(record)
+    assert not validator.is_valid({key: value for key, value in record.items() if key != "name"})
+    assert not validator.is_valid({**record, "decorations_awards": [{"name": None, "count": None}]})
+    assert not validator.is_valid({**record, "separation": {"date": None, "place": None}})
 
 
 def test_whitespace_case_offsets_unicode_and_page_boundaries():

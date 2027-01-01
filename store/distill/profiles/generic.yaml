@@ -1,5 +1,5 @@
 name: generic
-version: 1
+version: 2
 description: "General text that does not fit a more specific profile."
 classify_hints: []
 schema:

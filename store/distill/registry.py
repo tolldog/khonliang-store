@@ -58,21 +58,24 @@ def _read_directory(directory, profiles, *, external):
         profiles[profile.name] = profile
 
 
-def _model_schema(node):
-    """Spans are Store-authored, never part of the model grammar."""
+def _model_schema(node, *, require_all=True):
+    """Project source facts without spans; the generation grammar visits every field."""
     if isinstance(node, list):
-        return [_model_schema(child) for child in node]
+        return [_model_schema(child, require_all=require_all) for child in node]
     if not isinstance(node, dict):
         return node
     for key in ("$ref", "$dynamicRef", "$recursiveRef"):
         if isinstance(node.get(key), str) and not node[key].startswith("#"):
             raise ValueError("schema references must be local fragments")
-    projected = {key: _model_schema(child) for key, child in node.items()}
+    projected = {key: _model_schema(child, require_all=require_all) for key, child in node.items()}
     props = projected.get("properties")
-    if isinstance(props, dict) and {"value", "evidence", "span"} <= props.keys():
-        del props["span"]
-        if "required" in projected:
-            projected["required"] = [key for key in projected["required"] if key != "span"]
+    if isinstance(props, dict):
+        if {"value", "evidence"} <= props.keys():
+            props.pop("span", None)
+            if "required" in projected:
+                projected["required"] = [key for key in projected["required"] if key != "span"]
+        elif require_all:
+            projected["required"] = list(props)
     return projected
 
 
@@ -97,7 +100,9 @@ def _parse_profile(data) -> Profile:
         raise ValueError("schema must describe an object")
     Draft202012Validator.check_schema(schema)
     model_schema = _model_schema(schema)
-    model_validator = Draft202012Validator(model_schema)
+    # Requiring every field guides generation, not the persisted record or
+    # the profile's concise examples, which may show only supported facts.
+    model_validator = Draft202012Validator(_model_schema(schema, require_all=False))
     validator = Draft202012Validator(schema)
     examples = data.get("examples")
     if (not isinstance(examples, list) or not examples or any(

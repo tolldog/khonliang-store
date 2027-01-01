@@ -1,5 +1,5 @@
 name: military
-version: 1
+version: 2
 description: "Military enlistment, discharge, unit roster, or service biography."
 classify_hints: ["army","navy","enlisted","honorable discharge","campaign stars","service number","br. stars","eame","asiatic-pacific"]
 schema:

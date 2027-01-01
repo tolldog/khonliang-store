@@ -202,10 +202,10 @@ uses verified fields only, and `needs_review` is true if any selected OCR page
 is flagged. Field search returns the stored artifact, document and version IDs,
 page, path, value, and span.
 
-Typed results are saved as `distillation` artifacts. Store reuses results on
-the same content version, page set, profile version, and model, with
-`cached: true` on reuse. Use `cache: false` to force extraction, including when
-changing only `purpose`.
+Typed results are saved as `distillation` artifacts. Set `purpose` to select
+a specific subject or entry on a page. Store reuses results on the same
+content version, page set, profile version, model, and `purpose`, with
+`cached: true` on reuse. Use `cache: false` to force a fresh extraction.
 
 ```yaml
 distill:

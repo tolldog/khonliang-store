@@ -1,5 +1,5 @@
 name: obituary_funeral
-version: 1
+version: 2
 description: "An obituary, funeral notice, or burial record."
 classify_hints: ["survived by","preceded in death","funeral home","obituary","interment","pallbearers"]
 schema:
