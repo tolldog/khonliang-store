@@ -121,7 +121,9 @@ for a verified read-only cache path and loopback viewer URL, and
 `blob_thumbnail` for a bounded JPEG. A private registration keeps the shared
 blob private until collection; private responses are served only to loopback
 viewer clients. `blob_search` lists registrations by metadata or searches
-current OCR sections and returns their page numbers.
+current OCR sections and returns one hit per raw blob and page. A project filter
+selects a registration in that project. Without it, each hit reports the
+earliest matching registration and the total `registrations` count.
 
 For either `blob_search(query=...)` or `artifact_grep(mode="indexed", ...)`,
 set `fuzzy=true` to search across common OCR misreadings. For example,
@@ -153,8 +155,18 @@ matched words needed no substitutions, otherwise `ocr_variant`). The default
 page. Later batches for the same raw bytes and extractor version extend or
 replace pages. `doc_extraction_get` returns the latest matching extraction or
 its requested available pages. Both skills can take a `version_id` to verify
-they target the intended raw bytes. Pinned page sections can be quoted with
-`artifact_excerpt(mode="cite")`.
+they target the intended raw bytes. Extractions are shared across the blob's
+registrations, but each registration has its own version IDs and pinned page
+citations (`artifact_excerpt(mode="cite")`). New registrations inherit the
+selected version for each OCR recipe. OCR pages may also carry
+`low_confidence_words`: up to 50 entries with text, probability from 0 to 1,
+character offsets, and up to five alternative spellings per word.
+
+For registrations that predate shared OCR, call `store_maintenance` with
+`action="backfill_registration_extractions"`. The default dry run counts
+affected registrations and missing versions; pass `dry_run=false` to apply it.
+Backfill uses the latest selected extraction per raw blob and OCR recipe and
+preserves existing pinned versions.
 
 `blob_link` adds a registration for existing bytes. `blob_unlink` refuses held
 registrations; after the last unlink, `blob_gc` reports or collects blobs past

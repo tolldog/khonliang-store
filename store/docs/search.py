@@ -57,13 +57,32 @@ def deactivate_version(conn: sqlite3.Connection, version_id: str) -> None:
     )
 
 
-def index_version(conn: sqlite3.Connection, version_id: str, previous_version_id: str | None = None) -> None:
+def index_version(conn: sqlite3.Connection, version_id: str, previous_version_id: str | None = None,
+                  *, equivalent_version_id: str | None = None) -> None:
     """Publish FTS rows in the same write transaction as the head change."""
     from store.docs import storage
 
     init_search(conn)
     if previous_version_id and previous_version_id != version_id:
         deactivate_version(conn, previous_version_id)
+    if equivalent_version_id and equivalent_version_id != version_id and conn.execute(
+        "SELECT 1 FROM doc_search_rows WHERE version_id = ? AND active = 1 LIMIT 1", (equivalent_version_id,),
+    ).fetchone():
+        # A sibling registration shares the exact manifest. Reuse the live
+        # indexed text instead of rereading and verifying the same pack spans.
+        conn.execute(
+            """INSERT INTO doc_search_rows(version_id, ordinal, active, heading_path, body)
+               SELECT ?, ordinal, 1, heading_path, body FROM doc_search_rows WHERE version_id = ? AND active = 1
+               ON CONFLICT(version_id, ordinal) DO UPDATE SET
+                   active = 1, heading_path = excluded.heading_path, body = excluded.body""",
+            (version_id, equivalent_version_id),
+        )
+        conn.execute(
+            """INSERT INTO doc_fts(rowid, heading_path, body)
+               SELECT rowid, heading_path, body FROM doc_search_rows WHERE version_id = ? AND active = 1""",
+            (version_id,),
+        )
+        return
     for row in storage.manifest(conn, version_id):
         ordinal = row["ordinal"]
         existing = conn.execute(
@@ -95,11 +114,11 @@ def _fts_error(exc: sqlite3.OperationalError) -> None:
 
 
 def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
-                snippet: bool = False, plan: FuzzyQuery | None = None):
+                snippet: bool = False, plan: FuzzyQuery | None = None, deduplicate_pages: bool = False):
     """Yield top rows and optional OCR match information, without scoring raw text in Python."""
-    preview = ", snippet(doc_fts, -1, '[', ']', '…', 16)" if snippet or plan is not None else ""
+    preview = ", substr(snippet(doc_fts, -1, '[', ']', '…', 16), 1, 320)" if snippet or plan is not None else ""
     try:
-        if plan is None:
+        if plan is None and not deduplicate_pages:
             rows = conn.execute(
                 f"SELECT {columns}{preview} FROM {joins} {where} ORDER BY {order} LIMIT ? OFFSET ?",
                 (*args, limit, offset),
@@ -108,30 +127,64 @@ def _query_rows(conn, columns, joins, where, args, order, limit, offset=0, *,
                 yield row, {}
             return
 
+        match_order = "relevance, sort_document, sort_ordinal"
+        projections = """doc_fts.rowid AS match_rowid, d.document_id AS sort_document,
+                         s.ordinal AS sort_ordinal, bm25(doc_fts, 4.0, 1.0) AS relevance"""
+        if deduplicate_pages:
+            projections += ", d.created_at AS registration_time, d.rowid AS registration_order"
+            # Run the full MATCH once, then choose the earliest registration
+            # among the matching, filtered rows for each raw page.
+            representatives = """, representatives AS (
+                SELECT matches.*, row_number() OVER (
+                    PARTITION BY body_hash, heading ORDER BY registration_time, registration_order
+                ) AS page_rank FROM matches
+            )"""
+            qualifying = "representatives WHERE page_rank = 1"
+        else:
+            representatives = ""
+            qualifying = "matches"
+        if plan is None:
+            rows = conn.execute(
+                f"""WITH matches AS MATERIALIZED (
+                    SELECT {columns}{preview}, {projections} FROM {joins} {where}
+                ){representatives}
+                SELECT * FROM {qualifying} ORDER BY {match_order} LIMIT ? OFFSET ?""",
+                (*args, limit, offset),
+            )
+            for row in rows:
+                yield row[:-7], {}
+            return
+
         # Count matching term groups from FTS postings. Long sections and
         # scattered terms are ranked correctly without loading their text.
         score = " + ".join(["(doc_fts.rowid IN (SELECT rowid FROM doc_fts WHERE doc_fts MATCH ?))"]
                            * len(plan.groups))
+        match_order = "coverage DESC, exact_count DESC, " + match_order
         marker = secrets.token_hex(12)
         start, end = f"\x1f{marker}", f"\x1e{marker}"
         openings = re.compile(re.escape(start) + "(.+?)" + re.escape(end))
+        materialize = "MATERIALIZED " if deduplicate_pages else ""
         rows = conn.execute(
-            f"""WITH ranked AS MATERIALIZED (
-                    SELECT {columns}, doc_fts.rowid AS match_rowid, d.document_id AS sort_document,
-                           s.ordinal AS sort_ordinal, bm25(doc_fts, 4.0, 1.0) AS relevance,
-                           {score} AS coverage, {score} AS exact_count
+            f"""WITH matches AS {materialize}(
+                    SELECT {columns}, {projections}, {score} AS coverage, {score} AS exact_count
                     FROM {joins} {where}
-                    ORDER BY coverage DESC, exact_count DESC, relevance, sort_document, sort_ordinal
-                    LIMIT ? OFFSET ?
+                ){representatives}, ranked AS MATERIALIZED (
+                    SELECT * FROM {qualifying} ORDER BY {match_order} LIMIT ? OFFSET ?
                 )
-                SELECT ranked.*, highlight(doc_fts, 0, ?, ?), highlight(doc_fts, 1, ?, ?){preview}
+                SELECT ranked.*, ranked.coverage, ranked.exact_count,
+                       highlight(doc_fts, 0, ?, ?), highlight(doc_fts, 1, ?, ?){preview}
                 FROM ranked CROSS JOIN doc_fts ON doc_fts.rowid = ranked.match_rowid
                 WHERE doc_fts MATCH ?
-                ORDER BY coverage DESC, exact_count DESC, relevance, sort_document, sort_ordinal""",
+                ORDER BY ranked.coverage DESC, ranked.exact_count DESC, ranked.relevance,
+                         ranked.sort_document, ranked.sort_ordinal""",
             (*plan.groups, *plan.exact, *args, limit, offset, start, end, start, end, plan.match),
         )
-        for *fields, _, _, _, _, coverage, exact, heading, body, excerpt in rows:
-            yield (*fields, excerpt), plan.describe(heading, body, openings=openings, coverage=coverage, exact=exact)
+        # Only the paginated rowids are re-matched for spelling highlights.
+        trailing = 14 if deduplicate_pages else 11
+        for row in rows:
+            coverage, exact, heading, body, excerpt = row[-5:]
+            yield (*row[:-trailing], excerpt), plan.describe(heading, body, openings=openings,
+                                                            coverage=coverage, exact=exact)
     except sqlite3.OperationalError as exc:
         _fts_error(exc)
         raise
@@ -173,9 +226,9 @@ def search_blobs(
 
     columns = "r.body_hash, d.document_id, d.title, r.kind"
     joins = """blob_registrations r JOIN documents d USING(document_id) JOIN blobs b USING(body_hash)"""
+
     clauses, args = [], []
-    for column, value in (("d.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity),
-                          ("d.media_type", mime)):
+    for column, value in (("d.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("d.media_type", mime)):
         if value is not None:
             clauses.append(f"{column} = ?")
             args.append(value)
@@ -184,7 +237,7 @@ def search_blobs(
             SELECT 1 FROM json_each(?) wanted WHERE NOT EXISTS (
                 SELECT 1 FROM json_each(r.metadata_json) stored
                 WHERE stored.key = wanted.key AND stored.type = wanted.type AND stored.value IS wanted.value))""")
-        # Use unescaped Unicode like the stored canonical metadata, including nested objects.
+        # Use unescaped Unicode like stored metadata, including nested objects.
         args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
     order = "d.document_id"
@@ -199,21 +252,31 @@ def search_blobs(
             JOIN doc_fts ON doc_fts.rowid = sr.rowid"""
         clauses.append("doc_fts MATCH ?")
         args.append(plan.match if plan else query)
-        order = "bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal"
     where = "WHERE " + " AND ".join(clauses) if clauses else ""
     hits = []
+    counts = {}
+    truncated = False
     rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
-                       snippet=query is not None, plan=plan)
+                       snippet=query is not None, plan=plan, deduplicate_pages=query is not None)
     for (digest, doc, title, blob_kind, *match), description in rows:
+        if len(hits) == limit:
+            truncated = True
+            break
         hit = {"blob_id": f"blob_{digest[:24]}", "document_id": doc, "title": title, "kind": blob_kind,
                **description}
         if match:
             version, heading, snippet = match
             hit.update(version_id=version, page=int(heading.removeprefix("Page ")))
+            if project is None:
+                if digest not in counts:
+                    counts[digest] = conn.execute(
+                        "SELECT count(*) FROM blob_registrations WHERE body_hash = ?", (digest,),
+                    ).fetchone()[0]
+                hit["registrations"] = counts[digest]
             if snippet:
-                hit["snippet"] = snippet[:320]
+                hit["snippet"] = snippet
         hits.append(hit)
-    result = {"hits": hits[:limit], "truncated": len(hits) > limit}
+    result = {"hits": hits, "truncated": truncated}
     if result["truncated"]:
         result["next_cursor"] = prefix + str(offset + limit)
     return result
@@ -235,7 +298,7 @@ def _ranked_hits(conn: sqlite3.Connection, query: str, project: str,
     return [
         {"handle": handle(doc, version, {
             "ordinal": ordinal, "heading_path": json.loads(path), "body_hash": digest,
-        }), **({"snippet": snippet[:320]} if snippet else {}), **({"title": title} if title else {}), **description}
+        }), **({"snippet": snippet} if snippet else {}), **({"title": title} if title else {}), **description}
         for (doc, version, ordinal, path, digest, title, snippet), description in rows
     ]
 
