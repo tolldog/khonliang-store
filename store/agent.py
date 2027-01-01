@@ -912,8 +912,8 @@ class StoreAgent(BaseAgent):
 
         def read():
             ledger = Ledger(lambda: self._blob_connection(local))
-            return ledger.queue(owner_agent=_optional_string(args, "owner_agent"), kind=_optional_string(args, "kind"),
-                                band_name=_optional_string(args, "band"), status=_optional_string(args, "status"),
+            filters = {key: _optional_string(args, key) or "" for key in ("owner_agent", "kind", "status")}
+            return ledger.queue(**filters, band_name=_optional_string(args, "band") or "",
                                 offset=_int_arg(args, "offset", 0), include_fields=True)
 
         return await local._run_authority(read)
