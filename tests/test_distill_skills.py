@@ -1,8 +1,8 @@
-import re
 import asyncio
 import base64
 from dataclasses import replace
 import json
+import re
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -108,7 +108,7 @@ async def test_evidence_cache_search_and_explicit_profile_override(distill, monk
     assert denied["error"]["code"] == "invalid" and "override: true" in denied["error"]["message"]
     override.unlink()
     fresh = await harness.call("artifact_distill", args)
-    assert fresh["profile_version"] == 2 and fresh["artifact_id"] != first["artifact_id"]
+    assert fresh["profile_version"] == 3 and fresh["artifact_id"] != first["artifact_id"]
     assert not fresh["cached"] and len(calls) == 2
     assert not (await harness.call("artifact_distill", {**args, "cache": False}))["cached"]
     assert len(calls) == 3

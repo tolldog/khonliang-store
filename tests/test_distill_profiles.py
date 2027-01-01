@@ -11,7 +11,7 @@ def test_builtin_examples_are_grounded_in_their_synthetic_sources():
     assert set(profiles) == {"deed", "will", "probate_estate", "court_case", "obituary_funeral", "military",
                              "census", "county_history_bio", "directory_atlas", "map_plat", "generic"}
     for profile in profiles.values():
-            assert profile.version == (3 if profile.name in {"military", "deed"} else 2)
+        assert profile.version == (3 if profile.name in {"military", "deed"} else 2)
         for example in profile.examples:
             _, dropped = verify(example["output"], [Page(1, example["text"])], profile)
             assert dropped == [], profile.name
