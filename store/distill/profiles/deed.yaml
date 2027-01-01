@@ -1,5 +1,5 @@
 name: deed
-version: 3
+version: 4
 description: "A conveyance of land, including deeds and mortgages."
 classify_hints: ["grantor","grantee","conveys","consideration","warranty deed","quitclaim","township","metes and bounds"]
 schema:
@@ -29,7 +29,7 @@ schema:
           residence: {$ref: '#/$defs/fact'}
           county: {$ref: '#/$defs/fact'}
           state: {$ref: '#/$defs/fact'}
-    consideration: {$ref: '#/$defs/fact'}
+    consideration: {$ref: '#/$defs/fact', normalize: money}
     legal_description: {$ref: '#/$defs/fact'}
     plss:
       type: array
@@ -51,7 +51,7 @@ schema:
           distance: {$ref: '#/$defs/fact'}
           monument: {$ref: '#/$defs/fact'}
           call: {$ref: '#/$defs/fact'}
-    acres: {$ref: '#/$defs/fact'}
+    acres: {$ref: '#/$defs/fact', normalize: number}
     lots:
       type: array
       items:
@@ -61,16 +61,16 @@ schema:
           lot: {$ref: '#/$defs/fact'}
           block: {$ref: '#/$defs/fact'}
           addition: {$ref: '#/$defs/fact'}
-    signing_date: {$ref: '#/$defs/fact'}
-    acknowledgment_date: {$ref: '#/$defs/fact'}
-    filing_date: {$ref: '#/$defs/fact'}
+    signing_date: {$ref: '#/$defs/fact', normalize: date}
+    acknowledgment_date: {$ref: '#/$defs/fact', normalize: date}
+    filing_date: {$ref: '#/$defs/fact', normalize: date}
     book: {$ref: '#/$defs/fact'}
     page: {$ref: '#/$defs/fact'}
     instrument_number: {$ref: '#/$defs/fact'}
     notary_justice_of_peace: {$ref: '#/$defs/fact'}
     attesting_witnesses: {type: array, items: {$ref: '#/$defs/fact'}}
     marks: {type: array, items: {$ref: '#/$defs/fact'}}
-    taxation_entry_date: {$ref: '#/$defs/fact'}
+    taxation_entry_date: {$ref: '#/$defs/fact', normalize: date}
     auditor: {$ref: '#/$defs/fact'}
     recorder: {$ref: '#/$defs/fact'}
     recorder_deputy: {$ref: '#/$defs/fact'}

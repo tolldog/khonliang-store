@@ -759,9 +759,13 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "distill_search",
-                "Find verified distill fields by dotted path, value substring, FTS5 expression, profile or project.",
+                "Find verified distill fields by path, text, profile or project; range filters require a field path.",
                 {"query": {"type": "string"}, "field": {"type": "string"}, "value": {"type": "string"},
                  "profile": {"type": "string"}, "project": {"type": "string"},
+                 "min": {"type": "number", "description": "Inclusive numeric lower bound."},
+                 "max": {"type": "number", "description": "Inclusive numeric upper bound."},
+                 "from": {"type": "string", "description": "Inclusive ISO date lower bound (YYYY[-MM[-DD]])."},
+                 "to": {"type": "string", "description": "Inclusive ISO date upper bound (YYYY[-MM[-DD]])."},
                  "limit": {"type": "integer", "default": 20}},
             ),
             Skill(

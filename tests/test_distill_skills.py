@@ -108,10 +108,40 @@ async def test_evidence_cache_search_and_explicit_profile_override(distill, monk
     assert denied["error"]["code"] == "invalid" and "override: true" in denied["error"]["message"]
     override.unlink()
     fresh = await harness.call("artifact_distill", args)
-    assert fresh["profile_version"] == 3 and fresh["artifact_id"] != first["artifact_id"]
+    assert fresh["profile_version"] == 4 and fresh["artifact_id"] != first["artifact_id"]
     assert not fresh["cached"] and len(calls) == 2
     assert not (await harness.call("artifact_distill", {**args, "cache": False}))["cached"]
     assert len(calls) == 3
+
+
+async def test_deed_range_search_matches_normalized_facts_not_other_fields(distill, monkeypatch):
+    harness, local, _ = distill
+    amount, date = "two hundred and forty dollars", "17th day of September 1854"
+    source = await artifact(harness, f"Signed the {date}; paid {amount}. Filed July 1904.")
+    other = await artifact(harness, "Signed in 1855; paid $35. Filed July 1854.")
+
+    def extract(body):
+        if "$35" in request_pages(body)[0]["text"]:
+            return {"consideration": fact("$35"), "signing_date": fact("1855"), "filing_date": fact("July 1854")}
+        return {"consideration": fact(amount), "signing_date": fact(date), "filing_date": fact("July 1904")}
+
+    dispatcher(monkeypatch, local, extract)
+    deed = await harness.call("artifact_distill", {"id": source, "profile": "deed"})
+    await harness.call("artifact_distill", {"id": other, "profile": "deed"})
+    signed = await harness.call("distill_search", {"field": "signing_date", "from": "1854", "to": "1854"})
+    assert [(hit["artifact_id"], hit["normalized"], hit["value"]) for hit in signed["hits"]] == [
+        (deed["artifact_id"], "1854-09-17", date)]
+    paid = await harness.call("distill_search", {"field": "consideration", "query": "hundred", "min": 200, "max": 300})
+    assert [(hit["artifact_id"], hit["normalized"], hit["value"]) for hit in paid["hits"]] == [
+        (deed["artifact_id"], 240.0, amount)]
+    july = await harness.call("distill_search", {"field": "filing_date", "from": "1904-07-31", "to": "1904-07-31"})
+    assert [(hit["artifact_id"], hit["normalize_precision"]) for hit in july["hits"]] == [
+        (deed["artifact_id"], "month")]
+    assert await harness.call("distill_search", {"field": "filing_date", "from": "1904-08-01"}) == {"hits": []}
+
+    for args in ({"min": 200}, {"field": "consideration", "min": True}, {"field": "consideration", "min": 3, "max": 2},
+                 {"field": "signing_date", "from": "1904-02-31"}, {"field": "signing_date", "from": "1854", "min": 200}):
+        assert (await harness.call("distill_search", args))["error"]["code"] == "invalid"
 
 
 async def test_auto_uses_word_hints_and_ambiguous_classification_is_cached(distill, monkeypatch):

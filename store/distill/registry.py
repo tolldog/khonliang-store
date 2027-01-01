@@ -11,6 +11,7 @@ from referencing.exceptions import Unresolvable
 import yaml
 
 from store.distill.client import DistillError
+from store.distill.normalize import NORMALIZERS
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Profile:
     prompt: str
     examples: list[dict]
     value_rules: tuple[tuple[re.Pattern, re.Pattern], ...]
+    normalizers: dict[str, str]
 
 
 @lru_cache(maxsize=1)
@@ -68,6 +70,8 @@ def _model_schema(node, *, require_all=True):
         if isinstance(node.get(key), str) and not node[key].startswith("#"):
             raise ValueError("schema references must be local fragments")
     projected = {key: _model_schema(child, require_all=require_all) for key, child in node.items()}
+    if isinstance(node.get("normalize"), str):
+        projected.pop("normalize")
     props = projected.get("properties")
     if isinstance(props, dict):
         if {"value", "evidence"} <= props.keys():
@@ -77,6 +81,21 @@ def _model_schema(node, *, require_all=True):
         elif require_all:
             projected["required"] = list(props)
     return projected
+
+
+def _field_normalizers(schema, path=""):
+    # Array elements share the field path used by the catalog.
+    if "normalize" in schema:
+        kind = schema["normalize"]
+        if not path or not isinstance(kind, str) or kind not in NORMALIZERS:
+            raise ValueError(f"invalid normalizer at {path or 'schema root'}")
+        yield path, kind
+    for name, child in schema.get("properties", {}).items():
+        if isinstance(child, dict):
+            yield from _field_normalizers(child, f"{path}.{name}" if path else name)
+    items = schema.get("items")
+    if isinstance(items, dict):
+        yield from _field_normalizers(items, path)
 
 
 def _parse_profile(data) -> Profile:
@@ -120,4 +139,4 @@ def _parse_profile(data) -> Profile:
         raise ValueError("value_rules must be an array of value_pattern/evidence_must_match regex pairs")
     value_rules = tuple((re.compile(rule[keys[0]], re.I), re.compile(rule[keys[1]], re.I)) for rule in rules)
     return Profile(name, version, data["description"], compiled, model_schema, model_validator,
-                   validator, data["prompt"], examples, value_rules)
+                   validator, data["prompt"], examples, value_rules, dict(_field_normalizers(schema)))

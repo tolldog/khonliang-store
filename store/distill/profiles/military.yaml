@@ -1,5 +1,5 @@
 name: military
-version: 3
+version: 4
 description: "Military enlistment, discharge, unit roster, or service biography."
 classify_hints: ["army","navy","enlisted","honorable discharge","campaign stars","service number","br. stars","eame","asiatic-pacific"]
 schema:
@@ -12,7 +12,7 @@ schema:
     education: {type: array, items: {$ref: '#/$defs/fact'}}
     residence: {$ref: '#/$defs/fact'}
     hometown: {$ref: '#/$defs/fact'}
-    entry_date: {$ref: '#/$defs/fact'}
+    entry_date: {$ref: '#/$defs/fact', normalize: date}
     training_locations: {type: array, items: {$ref: '#/$defs/fact'}}
     theater: {type: array, items: {$ref: '#/$defs/fact'}}
     serial_number: {$ref: '#/$defs/fact'}
@@ -25,7 +25,7 @@ schema:
         additionalProperties: false
         properties:
           event: {$ref: '#/$defs/fact'}
-          date: {$ref: '#/$defs/fact'}
+          date: {$ref: '#/$defs/fact', normalize: date}
     places:
       type: array
       items:
@@ -50,14 +50,14 @@ schema:
       type: object
       additionalProperties: false
       properties:
-        date: {$ref: '#/$defs/fact'}
+        date: {$ref: '#/$defs/fact', normalize: date}
         place: {$ref: '#/$defs/fact'}
         type: {$ref: '#/$defs/fact'}
     enlistment:
       type: object
       additionalProperties: false
       properties:
-        date: {$ref: '#/$defs/fact'}
+        date: {$ref: '#/$defs/fact', normalize: date}
         place: {$ref: '#/$defs/fact'}
   $defs:
     fact:

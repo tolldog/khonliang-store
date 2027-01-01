@@ -8,6 +8,7 @@ from typing import Any
 from referencing.exceptions import Unresolvable
 
 from store.distill.client import DistillError
+from store.distill.normalize import fact_normalization
 from store.distill.registry import Profile
 
 
@@ -112,6 +113,10 @@ def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list
     verified = walk(record, "")
     if not _valid(profile.validator, verified):
         raise DistillError("invalid", "verified record does not match the distill profile schema")
+    if profile.normalizers:
+        for path, fact in facts(verified):
+            if kind := profile.normalizers.get(path):
+                fact.update(fact_normalization(kind, fact["value"], fact["evidence"]))
     return verified, dropped
 
 

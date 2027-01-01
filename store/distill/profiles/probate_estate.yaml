@@ -1,5 +1,5 @@
 name: probate_estate
-version: 2
+version: 3
 description: "Estate administration, probate files, claims, and inventories."
 classify_hints: ["estate of","letters of administration","administrator","inventory and appraisement","estate claims"]
 schema:
@@ -7,7 +7,7 @@ schema:
   additionalProperties: false
   properties:
     decedent: {$ref: '#/$defs/fact'}
-    death_date: {$ref: '#/$defs/fact'}
+    death_date: {$ref: '#/$defs/fact', normalize: date}
     death_place: {$ref: '#/$defs/fact'}
     administrator: {type: array, items: {$ref: '#/$defs/fact'}}
     executor: {type: array, items: {$ref: '#/$defs/fact'}}
@@ -26,7 +26,7 @@ schema:
         additionalProperties: false
         properties:
           claimant: {$ref: '#/$defs/fact'}
-          amount: {$ref: '#/$defs/fact'}
+          amount: {$ref: '#/$defs/fact', normalize: money}
           basis: {$ref: '#/$defs/fact'}
     inventory_items:
       type: array
@@ -36,7 +36,7 @@ schema:
         properties:
           item: {$ref: '#/$defs/fact'}
           quantity: {$ref: '#/$defs/fact'}
-          appraised_value: {$ref: '#/$defs/fact'}
+          appraised_value: {$ref: '#/$defs/fact', normalize: money}
     court: {$ref: '#/$defs/fact'}
     court_term: {$ref: '#/$defs/fact'}
     case_number: {$ref: '#/$defs/fact'}

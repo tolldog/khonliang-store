@@ -1,5 +1,5 @@
 name: obituary_funeral
-version: 2
+version: 3
 description: "An obituary, funeral notice, or burial record."
 classify_hints: ["survived by","preceded in death","funeral home","obituary","interment","pallbearers"]
 schema:
@@ -7,11 +7,11 @@ schema:
   additionalProperties: false
   properties:
     decedent: {$ref: '#/$defs/fact'}
-    birth_date: {$ref: '#/$defs/fact'}
+    birth_date: {$ref: '#/$defs/fact', normalize: date}
     birth_place: {$ref: '#/$defs/fact'}
-    death_date: {$ref: '#/$defs/fact'}
+    death_date: {$ref: '#/$defs/fact', normalize: date}
     death_place: {$ref: '#/$defs/fact'}
-    age: {$ref: '#/$defs/fact'}
+    age: {$ref: '#/$defs/fact', normalize: number}
     parents: {type: array, items: {$ref: '#/$defs/fact'}}
     spouses: {type: array, items: {$ref: '#/$defs/fact'}}
     children:
@@ -39,13 +39,13 @@ schema:
           name: {$ref: '#/$defs/fact'}
           relationship: {$ref: '#/$defs/fact'}
     church: {$ref: '#/$defs/fact'}
-    funeral_date: {$ref: '#/$defs/fact'}
+    funeral_date: {$ref: '#/$defs/fact', normalize: date}
     funeral_place: {$ref: '#/$defs/fact'}
     burial_place: {$ref: '#/$defs/fact'}
-    burial_date: {$ref: '#/$defs/fact'}
+    burial_date: {$ref: '#/$defs/fact', normalize: date}
     funeral_home: {$ref: '#/$defs/fact'}
     newspaper: {$ref: '#/$defs/fact'}
-    publication_date: {$ref: '#/$defs/fact'}
+    publication_date: {$ref: '#/$defs/fact', normalize: date}
   $defs:
     fact:
       anyOf:

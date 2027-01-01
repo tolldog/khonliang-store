@@ -11,7 +11,8 @@ def test_builtin_examples_are_grounded_in_their_synthetic_sources():
     assert set(profiles) == {"deed", "will", "probate_estate", "court_case", "obituary_funeral", "military",
                              "census", "county_history_bio", "directory_atlas", "map_plat", "generic"}
     for profile in profiles.values():
-        assert profile.version == (3 if profile.name in {"military", "deed"} else 2)
+        assert profile.version == {"military": 4, "deed": 4, "will": 3, "probate_estate": 3,
+                                   "obituary_funeral": 3, "census": 3}.get(profile.name, 2)
         for example in profile.examples:
             _, dropped = verify(example["output"], [Page(1, example["text"])], profile)
             assert dropped == [], profile.name
@@ -53,6 +54,8 @@ def test_military_service_bio_preserves_evidenced_person_and_service_context():
     assert not dropped
     assert checked["parents"][1]["value"] == "Sam Alder"
     assert checked["entry_date"]["value"] == "May 1943" and "enlistment" not in checked
+    assert checked["entry_date"]["normalized"] == "1943-05"
+    assert checked["entry_date"]["normalize_precision"] == "month"
     start = source.index("Camp Harbor")
     assert checked["training_locations"][0] == {
         **fact("Camp Harbor"), "span": {"page": 2, "start": start, "end": start + len("Camp Harbor")},
