@@ -554,9 +554,10 @@ class BlobStore:
             extractions.append(item)
         derived = []
         source = artifact_source_blob_sql("a.metadata")
-        for doc, kind, model, created_at in conn.execute(
-            f"""SELECT document_id, kind, model, created_at FROM (
-                    SELECT d.document_id, a.kind, json_extract(a.metadata, '$.model') AS model, d.created_at,
+        for doc, project, version, artifact, kind, model, created_at in conn.execute(
+            f"""SELECT document_id, project, version_id, artifact_id, kind, model, created_at FROM (
+                    SELECT d.document_id, d.project, v.version_id, a.id AS artifact_id,
+                           a.kind, json_extract(a.metadata, '$.model') AS model, d.created_at,
                            row_number() OVER (PARTITION BY d.document_id ORDER BY a.rowid DESC) AS choice
                     FROM artifacts a JOIN doc_version_sources s ON s.raw_artifact_id = a.id
                     JOIN doc_versions v USING(version_id)
@@ -564,7 +565,8 @@ class BlobStore:
                     WHERE ({source}) = ?
                 ) WHERE choice = 1 ORDER BY created_at, document_id""", (blob_id,),
         ):
-            item = {"document_id": doc, "kind": kind, "model": model, "created_at": created_at}
+            item = {"document_id": doc, "project": project, "version_id": version, "artifact_id": artifact,
+                    "kind": kind, "model": model, "created_at": created_at}
             remaining -= wire_size(item)
             if remaining < 0:
                 raise budget_error()

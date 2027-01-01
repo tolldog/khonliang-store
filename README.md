@@ -130,8 +130,10 @@ Search also includes indexed documents whose source artifact has a
 derived document and version IDs, its artifact kind (`derived_kind`), and an
 optional `metadata.page`. Search filters still apply to the source blob's
 registration, not the derived document. Each matching derived document
-appears once per source blob and is listed under `blob_metadata.derived`.
-Derived documents do not move the source registration's OCR head.
+appears once per source blob and is listed under `blob_metadata.derived` with
+its project, head version ID, and the newest linked artifact ID for that head
+and source blob. Derived documents do not move the source registration's OCR
+head.
 
 For either `blob_search(query=...)` or `artifact_grep(mode="indexed", ...)`,
 set `fuzzy=true` to search across common OCR misreadings. For example,
