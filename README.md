@@ -165,10 +165,10 @@ retained body.
 
 ## Typed distill
 
-Requires the `local` or `composite` backend. With `profile` omitted or set
-to `brief`, `artifact_distill` keeps its existing deterministic artifact
-digest. `artifact_distill_many` is likewise unchanged. For an evidence-backed
-record, use a named profile or `auto`.
+Requires the `local` or `composite` backend. With `profile` omitted, `null`,
+or `brief`, `artifact_distill` requires `id` and returns its existing
+deterministic artifact digest. `artifact_distill_many` is likewise unchanged.
+For an evidence-backed record, use a named profile or `auto`.
 
 | Skill | Arguments |
 | --- | --- |
@@ -186,12 +186,17 @@ For documents and blobs, Store reads selected `Page N` sections from the
 current extraction unless a document version is pinned. Raw text artifacts
 are page 1. A batch processes one item at a time in the dispatcher's `batch`
 queue, with one item per selected document page or indexed search hit.
-Synchronous requests use the `default` queue.
+Synchronous requests use the `default` queue. If the dispatcher is temporarily
+unavailable, the batch item remains pending with a `retry_at` timestamp. Other
+ready items can run while it backs off, up to ten minutes between attempts.
 
 Each non-null fact includes its value, the source quote, and `{page, start,
 end}` offsets into that page's text (zero-based characters, exclusive end).
-Store allows only whitespace and case differences when locating a quote; if
-it cannot locate the quote, the fact becomes null and its path is reported
+The span proves the provenance of the quote for each value. Quotes must match
+whole words or a whole number, allowing only whitespace and case differences.
+The profile guides how the model normalizes values; Store checks that
+normalization only where the profile declares a `value_rules` check. Facts
+that cannot be verified become null and are listed with `path` and `reason`
 in `dropped_fields`. The final record must pass the profile schema. The digest
 uses verified fields only, and `needs_review` is true if any selected OCR page
 is flagged. Field search returns the stored artifact, document and version IDs,
@@ -219,11 +224,14 @@ OCR context on an 11 GB GPU than the larger alternatives.
 Site-local `.yaml` or `.yml` profiles declare `name`, `version`, `description`,
 `classify_hints` (keywords or `re:`-prefixed regular expressions), `schema`
 (JSON Schema), a concise `prompt`, and `examples` with `text` and `output`.
+An optional `value_rules` list pairs a `value_pattern` with an
+`evidence_must_match` regular expression. Both patterns are case-insensitive;
+when the first matches a value, the second must match its source quote.
 A fact schema should allow null or an object with `value`, `evidence`, and
 `span`; omit `span` from examples because Store derives it. A same-named
 profile replaces an existing one only with `override: true`. Increment
-`version` when changing the schema, prompt, or examples to invalidate old
-records lazily.
+`version` when changing the schema, prompt, rules, or examples to invalidate
+old records lazily.
 
 ## Phase status
 

@@ -70,6 +70,9 @@ schema:
                 start: {type: integer, minimum: 0}
                 end: {type: integer, minimum: 1}
 prompt: "Distinguish enlistment from induction and discharge. In WWII service bios, expand AP as Asiatic-Pacific ribbon, PL as Philippine Liberation, GCM as Good Conduct Medal, ETO as European Theater of Operations, and EAME as European-African-Middle Eastern campaign ribbon. “3 Br. Stars” means three bronze campaign/service stars on a theater ribbon, NOT the Bronze Star Medal unless written “Bronze Star Medal.” Preserve the abbreviation verbatim in evidence."
+value_rules:
+  - value_pattern: 'Bronze Star Medal'
+    evidence_must_match: 'Bronze Star( Medal)?\b(?!s)'
 examples:
   - text: "Hazel Venn served in the Army. AP, 3 Br. Stars."
     output: {"decorations_awards":[{"name":{"value":"three bronze campaign stars","evidence":"3 Br. Stars"},"theater_ribbon":{"value":"Asiatic-Pacific ribbon","evidence":"AP, 3 Br. Stars"}}]}

@@ -2,12 +2,17 @@
 
 from array import array
 from dataclasses import dataclass
+import re
 from typing import Any
 
 from referencing.exceptions import Unresolvable
 
 from store.distill.client import DistillError
 from store.distill.registry import Profile
+
+
+_MEANINGFUL_WORD = re.compile(r"[^\W_]{2,}")
+_NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
 
 
 @dataclass(frozen=True)
@@ -48,7 +53,7 @@ def _valid(validator, record):
         raise DistillError("invalid", "distill profile contains an unresolved schema reference") from None
 
 
-def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list[str]]:
+def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list[dict[str, str]]]:
     if not _valid(profile.model_validator, record):
         raise DistillError("invalid", "dispatcher record does not match the distill profile schema")
     page_index = {}
@@ -72,13 +77,22 @@ def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list
             matches[needle] = locate(needle) if needle else None
         match = matches[needle]
         if match is None:
-            dropped.append(path)
+            dropped.append({"path": path, "reason": "evidence_not_found"})
             return None
         page, start, end = match
-        return {"value": node["value"], "evidence": page.text[start:end],
-                "span": {"page": page.number, "start": start, "end": end}}
+        quote = page.text[start:end]
+        if profile.value_rules:
+            value, evidence = (" ".join(str(part).split()) for part in (node["value"], quote))
+            if any(pattern.search(value) and not required.search(evidence)
+                   for pattern, required in profile.value_rules):
+                dropped.append({"path": path, "reason": "value_rule_mismatch"})
+                return None
+        return {"value": node["value"], "evidence": quote, "span": {"page": page.number, "start": start, "end": end}}
 
     def locate(needle):
+        number = _NUMBER.fullmatch(needle) is not None
+        if not number and not _MEANINGFUL_WORD.search(needle):
+            return None
         for page in pages:
             if page.number not in page_index:
                 page_index[page.number] = _mapped(page.text)
@@ -88,7 +102,9 @@ def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list
                 start, end = offsets[pos], offsets[pos + len(needle) - 1] + 1
                 # Do not accept only part of a case-folded character (e.g. ß -> ss).
                 if ((pos == 0 or offsets[pos - 1] != start)
-                        and (pos + len(needle) == len(offsets) or offsets[pos + len(needle)] != end - 1)):
+                        and (pos + len(needle) == len(offsets) or offsets[pos + len(needle)] != end - 1)
+                        and _word_bounds(page.text, start, end, number)
+                        and (number or _MEANINGFUL_WORD.search(page.text, start, end))):
                     return page, start, end
                 pos = normalized.find(needle, pos + 1)
         return None
@@ -97,6 +113,17 @@ def verify(record: Any, pages: list[Page], profile: Profile) -> tuple[dict, list
     if not _valid(profile.validator, verified):
         raise DistillError("invalid", "verified record does not match the distill profile schema")
     return verified, dropped
+
+
+def _word_bounds(text, start, end, number):
+    if ((start and text[start - 1].isalnum()) or (end < len(text) and text[end].isalnum())):
+        return False
+    if number:
+        # A sign, thousands separator, or decimal point can be part of the number.
+        return not ((start >= 2 and text[start - 1] in ",." and text[start - 2].isdecimal())
+                    or (end + 1 < len(text) and text[end] in ",." and text[end + 1].isdecimal())
+                    or (start and text[start - 1] in "+-" and (start == 1 or not text[start - 2].isalnum())))
+    return True
 
 
 def facts(node, path=""):

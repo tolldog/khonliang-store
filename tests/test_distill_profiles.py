@@ -25,10 +25,40 @@ def test_whitespace_case_offsets_unicode_and_page_boundaries():
     assert checked == {"people": [{"value": "Straße", "evidence": "Straße\n\tJr.",
                                    "span": {"page": 3, "start": 2, "end": text.index(" End")}}, None],
                        "places": [None]}
-    assert dropped == ["people[1]", "places[0]"]
+    assert dropped == [{"path": path, "reason": "evidence_not_found"} for path in ("people[1]", "places[0]")]
     assert "Straße" in digest(checked) and "Made Up" not in digest(checked) and "Imaginary" not in digest(checked)
     checked, dropped = verify({"people": [{"value": "X", "evidence": "s"}]}, [Page(1, "ß")], profile)
-    assert checked["people"] == [None] and dropped == ["people[0]"]
+    assert checked["people"] == [None] and dropped == [{"path": "people[0]", "reason": "evidence_not_found"}]
+
+
+@pytest.mark.parametrize(("source", "quote"), [("Japan", "ap"), ("R", "r"), ("1914", "1"), ("1,200", "1")])
+def test_short_or_partial_evidence_does_not_ground_an_unrelated_value(source, quote):
+    profile = load_profiles()["generic"]
+    raw = {"places": [{"value": "Cedar Hill", "evidence": quote}]}
+    checked, dropped = verify(raw, [Page(1, source)], profile)
+    assert checked == {"places": [None]}
+    assert dropped == [{"path": "places[0]", "reason": "evidence_not_found"}]
+
+
+def test_whole_single_digit_evidence_is_allowed_and_uses_correct_occurrence():
+    profile = load_profiles()["deed"]
+    raw = {"book": {"value": "1", "evidence": "1"}}
+    checked, dropped = verify(raw, [Page(7, "In 1914, Book 1 was filed.")], profile)
+    assert checked == {"book": {"value": "1", "evidence": "1", "span": {"page": 7, "start": 14, "end": 15}}}
+    assert not dropped
+
+
+def test_bronze_star_medal_requires_specific_words_in_the_quote():
+    profile = load_profiles()["military"]
+    raw = {"decorations_awards": [
+        {"name": {"value": "Bronze Star Medal", "evidence": "3 Br. Stars"}},
+        {"name": {"value": "Bronze Star Medal", "evidence": "bronze stars"}},
+        {"name": {"value": "Bronze Star Medal", "evidence": "Bronze Star Medal"}},
+    ]}
+    checked, dropped = verify(raw, [Page(1, "3 Br. Stars and two bronze stars. Awarded the Bronze\nStar Medal.")], profile)
+    assert checked["decorations_awards"][:2] == [{"name": None}, {"name": None}]
+    assert checked["decorations_awards"][2]["name"]["evidence"] == "Bronze\nStar Medal"
+    assert dropped == [{"path": f"decorations_awards[{i}].name", "reason": "value_rule_mismatch"} for i in (0, 1)]
 
 
 def test_structural_schema_validation_after_dropping_a_field(tmp_path):

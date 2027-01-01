@@ -408,17 +408,34 @@ class StoreAgent(BaseAgent):
     async def _distill_worker(self, local: LocalArtifactStore, config: DistillConfig) -> None:
         while not self._distill_stopping:
             self._distill_wake.clear()
-            item = await local.distill_job_next()
-            if "error" in item:
-                logger.warning("could not read pending distill jobs: %s", item["error"]["message"])
-                return
-            if not item:
-                await self._distill_wake.wait()
-                continue
-            if self._distill_stopping:
-                return
-            result = await local.distill_typed(config, item["request"], queue="batch")
-            saved = await local.distill_job_finish(item, result)
+            item = {}
+            try:
+                item = await local.distill_job_next()
+                if "error" in item:
+                    logger.warning("could not read pending distill jobs: %s", item["error"]["message"])
+                    return
+                if self._distill_stopping:
+                    return
+                if "request" not in item:
+                    try:
+                        await asyncio.wait_for(self._distill_wake.wait(), item.get("retry_in"))
+                    except TimeoutError:
+                        pass
+                    continue
+                result = await local.distill_typed(config, item["request"], queue="batch")
+                saved = await local.distill_job_finish(item, result)
+            except Exception as exc:  # noqa: BLE001
+                # An unexpected error must not strand a known item or surface model data in logs.
+                logger.error("unexpected typed distill worker error: %s", type(exc).__name__)
+                if "request" not in item:
+                    return
+                try:
+                    saved = await local.distill_job_finish(
+                        item, artifact_error("internal", "unexpected typed distill worker error"),
+                    )
+                except Exception as save_exc:  # noqa: BLE001
+                    logger.error("could not record typed distill worker error: %s", type(save_exc).__name__)
+                    return
             if "error" in saved:
                 logger.warning("could not record distill job progress: %s", saved["error"]["message"])
                 return
@@ -720,8 +737,9 @@ class StoreAgent(BaseAgent):
             Skill(
                 "artifact_distill",
                 "Persist or reuse a brief artifact digest or an evidence-verified typed record.",
-                {"id": {"type": "string"}, **_distill_parameters(4000), **_typed_distill_parameters(),
-                 "profile": {"type": "string", "default": "brief"}},
+                {"id": {"type": "string", "description": "Required when profile is absent, null, or brief."},
+                 **_distill_parameters(4000), **_typed_distill_parameters(),
+                 "profile": {"default": "brief", "description": "A profile name, auto, brief, or null (brief)."}},
             ),
             Skill(
                 "artifact_distill_many",
@@ -1241,14 +1259,17 @@ class StoreAgent(BaseAgent):
         if local is None:
             return _authority_unavailable()
         try:
-            profile = args.get("profile", "brief")
-            if profile != "brief":
+            profile = args.get("profile")
+            if profile not in (None, "brief"):
                 if self._distill_config is None:
                     return artifact_error("invalid", self._distill_config_error)
                 return await local.distill_typed(self._distill_config, args)
+            if "id" not in args:
+                return {"error": "missing required arg for 'artifact_distill': 'id'."}
+            aid = _required_string(args, "id")
             if any(args.get(key) is not None for key in ("document_id", "blob_id", "version_id", "page", "pages", "model")):
                 return artifact_error("invalid", "document, blob, page and model selectors require a typed profile")
-            return await local.distill(_required_string(args, "id"), **_distill_args(args, 4000))
+            return await local.distill(aid, **_distill_args(args, 4000))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 

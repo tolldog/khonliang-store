@@ -24,6 +24,7 @@ class Profile:
     validator: Draft202012Validator
     prompt: str
     examples: list[dict]
+    value_rules: tuple[tuple[re.Pattern, re.Pattern], ...]
 
 
 @lru_cache(maxsize=1)
@@ -104,5 +105,14 @@ def _parse_profile(data) -> Profile:
         or not model_validator.is_valid(example.get("output")) for example in examples
     )):
         raise ValueError("examples must contain text and schema-valid output")
+    rules = data.get("value_rules", [])
+    keys = ("value_pattern", "evidence_must_match")
+    if not isinstance(rules, list) or any(
+        not isinstance(rule, dict) or rule.keys() != set(keys)
+        or any(not isinstance(rule[key], str) or not rule[key].strip() for key in keys)
+        for rule in rules
+    ):
+        raise ValueError("value_rules must be an array of value_pattern/evidence_must_match regex pairs")
+    value_rules = tuple((re.compile(rule[keys[0]], re.I), re.compile(rule[keys[1]], re.I)) for rule in rules)
     return Profile(name, version, data["description"], compiled, model_schema, model_validator,
-                   validator, data["prompt"], examples)
+                   validator, data["prompt"], examples, value_rules)

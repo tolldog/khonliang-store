@@ -58,7 +58,8 @@ def loopback_endpoint(base_url: str) -> str:
             raise ValueError
         # Do not resolve localhost through DNS or permit alternate host spellings.
         address = ip_address("127.0.0.1" if host == "localhost" else host)
-        if not address.is_loopback or getattr(address, "scope_id", None) is not None:
+        if (not address.is_loopback
+                or address.version == 6 and (address.ipv4_mapped is not None or address.scope_id is not None)):
             raise ValueError
         authority = str(address) if address.version == 4 else f"[{address}]"
         if port is not None:
@@ -99,7 +100,9 @@ def submit(config: DistillConfig, *, model: str, queue: str, messages: list, sch
         raise DistillError("unavailable", "typed distill dispatcher timed out") from None
     except httpx.HTTPStatusError as exc:
         # An upstream response can quote the prompt; don't surface its body.
-        raise DistillError("unavailable", f"typed distill dispatcher returned HTTP {exc.response.status_code}") from None
+        status = exc.response.status_code
+        code = "unavailable" if status in (408, 425, 429) or status >= 500 else "invalid"
+        raise DistillError(code, f"typed distill dispatcher returned HTTP {status}") from None
     except httpx.RequestError:
         raise DistillError("unavailable", "cannot reach typed distill dispatcher") from None
     try:

@@ -4,6 +4,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import httpx
 import pymupdf
@@ -12,7 +13,7 @@ import pytest_asyncio
 from khonliang_bus.testing import AgentTestHarness
 
 from store.agent import StoreAgent
-from store.distill import client, registry
+from store.distill import catalog, client, registry
 
 pytestmark = pytest.mark.asyncio
 
@@ -74,7 +75,8 @@ async def test_evidence_cache_search_and_explicit_profile_override(distill, monk
     first = await harness.call("artifact_distill", args)
     span = {"page": 1, "start": text.index("Thea"), "end": text.index("Toll") + len("Toll")}
     assert first["record"] == {"grantees": [{"name": {**fact("Thea Toll"), "span": span}}], "consideration": None}
-    assert first["cached"] is False and first["dropped_fields"] == ["consideration"] and not first["needs_review"]
+    assert first["cached"] is False and not first["needs_review"]
+    assert first["dropped_fields"] == [{"path": "consideration", "reason": "evidence_not_found"}]
     assert "Thea Toll" in first["digest"] and "$100" not in first["digest"] and calls[0]["model"] == "qwen2.5:7b"
     saved = await local.metadata(first["artifact_id"])
     assert saved["source_artifacts"] == [aid] and saved["producer"] == "store-typed"
@@ -114,11 +116,12 @@ async def test_auto_uses_word_hints_and_ambiguous_classification_is_cached(disti
     deed = await artifact(harness, "Warranty deed. The grantor conveys to grantee Bea Holt for stated consideration.")
     ambiguous = await artifact(harness, "One entry for Ezra Flint.")
     harness.agent._distill_config = replace(harness.agent._distill_config, classifier_model="qwen3:8b")
+    confidence = 0.64
 
     def extract(body):
         if "confidence" in body["format"].get("properties", {}):
             assert body["model"] == "qwen3:8b" and "generic" in body["format"]["properties"]["profile"]["enum"]
-            return {"profile": "generic", "confidence": 0.64}
+            return {"profile": "generic", "confidence": confidence}
         if "Warranty deed" in request_pages(body)[0]["text"]:
             return {"grantees": [{"name": fact("Bea Holt")}]}
         return {"people": [fact("Ezra Flint")]}
@@ -132,6 +135,11 @@ async def test_auto_uses_word_hints_and_ambiguous_classification_is_cached(disti
     assert first["model"] == "gemma3:12b" and len(calls) == 3
     assert await harness.call("artifact_distill", args) == {**first, "cached": True}
     assert len(calls) == 3
+    confidence = 0.82
+    refreshed = await harness.call("artifact_distill", {**args, "cache": False})
+    assert refreshed["classification"]["confidence"] == 0.82 and len(calls) == 5
+    assert await harness.call("artifact_distill", args) == {**refreshed, "cached": True}
+    assert len(calls) == 5
 
 
 async def test_military_abbreviations_and_invalid_record(distill, monkeypatch):
@@ -167,6 +175,9 @@ async def test_brief_and_remote_dispatcher_refusal(distill, monkeypatch):
     default = await harness.call("artifact_distill", args)
     assert default["digest"] == "mode: brief\npurpose: test\nsource_lines: 3\nsource_chars: 20\n\n  line one\nline two"
     assert await harness.call("artifact_distill", {**args, "profile": "brief"}) == default
+    assert await harness.call("artifact_distill", {**args, "profile": None}) == default
+    for brief in ({}, {"profile": "brief"}, {"profile": None}):
+        assert await harness.call("artifact_distill", brief) == {"error": "missing required arg for 'artifact_distill': 'id'."}
     assert (await harness.call("artifact_distill", {**args, "profile": "generic"}))["error"]["code"] == "invalid"
     batch = await harness.call("distill_many", {"ids": [aid], "profile": "generic"})
     assert batch["error"]["code"] == "invalid"
@@ -259,3 +270,70 @@ async def test_batch_persists_item_errors_and_resumes_after_reopen(distill, monk
     finally:
         release.set()
         await reopened.agent.shutdown()
+
+
+async def test_batch_retries_transient_dispatcher_failures_with_capped_backoff(distill, monkeypatch):
+    harness, local, _ = distill
+    aid = await artifact(harness, "Lea Holt")
+    clock = 1_000
+    monkeypatch.setattr(catalog, "time", SimpleNamespace(time=lambda: clock))
+    delays = [5, 10, 20, 40, 80, 160, 320, 600, 600]
+    calls = []
+    persisted = asyncio.Queue()
+    finish = local.distill_job_finish
+
+    async def notify_finished(item, result):
+        saved = await finish(item, result)
+        persisted.put_nowait(result)
+        return saved
+
+    def fake_post(url, body, timeout):
+        assert body["queue"] == "batch"
+        calls.append(clock)
+        req = httpx.Request("POST", url)
+        if len(calls) == 1:
+            raise httpx.ConnectError("refused", request=req)
+        if len(calls) == 2:
+            raise httpx.ReadTimeout("timed out", request=req)
+        if len(calls) <= len(delays):
+            status = 408 if len(calls) == 3 else 503
+            return httpx.Response(status, request=req)
+        return httpx.Response(200, request=req, json={"result": {"text": json.dumps({"people": [fact("Lea Holt")]})}})
+
+    monkeypatch.setattr(local, "distill_job_finish", notify_finished)
+    monkeypatch.setattr(client, "_post", fake_post)
+    job = await harness.call("distill_many", {"ids": [aid], "profile": "generic"})
+    for attempt, delay in enumerate(delays, 1):
+        async with asyncio.timeout(3):
+            result = await persisted.get()
+        assert result["error"]["code"] == "unavailable"
+        status = await harness.call("distill_status", {"job_id": job["job_id"]})
+        assert status["items"] == [{"item": 0, "id": aid, "status": "pending", "retry_at": clock + delay}]
+        assert status["failed"] == status["completed"] == 0 and len(calls) == attempt
+        clock += delay
+        harness.agent._kick_distill_worker()
+    done = await wait_for_job(harness, job["job_id"])
+    assert done["items"][0]["artifact_id"] and done["succeeded"] == 1
+    assert len(calls) == len(delays) + 1
+
+
+async def test_batch_fails_permanent_http_errors_and_continues_after_worker_exception(distill, monkeypatch):
+    harness, _, _ = distill
+    ids = [await artifact(harness, text) for text in ("Bad request", "Raise an error", "Lea Holt")]
+
+    def fake_post(url, body, timeout):
+        text = request_pages(body)[0]["text"]
+        req = httpx.Request("POST", url)
+        if text == "Bad request":
+            return httpx.Response(400, request=req)
+        if text == "Raise an error":
+            raise RuntimeError("unexpected client error")
+        return httpx.Response(200, request=req, json={"result": {"text": json.dumps({"people": [fact("Lea Holt")]})}})
+
+    monkeypatch.setattr(client, "_post", fake_post)
+    job = await harness.call("distill_many", {"ids": ids, "profile": "generic"})
+    done = await wait_for_job(harness, job["job_id"])
+    assert [item["status"] for item in done["items"]] == ["failed", "failed", "succeeded"]
+    assert done["items"][0]["error"]["code"] == "invalid"
+    assert done["items"][1]["error"] == {"code": "internal", "message": "unexpected typed distill worker error"}
+    assert done["items"][2]["artifact_id"]

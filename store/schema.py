@@ -206,9 +206,10 @@ _TYPED_DISTILL = (
     )""",
     """CREATE TABLE distill_job_items (
         job_id TEXT NOT NULL REFERENCES distill_jobs(job_id), item INTEGER NOT NULL, source_json TEXT NOT NULL,
-        started_at REAL, artifact_id TEXT, error_json TEXT, PRIMARY KEY(job_id, item)
+        started_at REAL, retry_at REAL NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0,
+        artifact_id TEXT, error_json TEXT, PRIMARY KEY(job_id, item)
     )""",
-    """CREATE INDEX idx_distill_job_items_pending ON distill_job_items(job_id, item)
+    """CREATE INDEX idx_distill_job_items_pending ON distill_job_items(retry_at, job_id, item)
        WHERE artifact_id IS NULL AND error_json IS NULL""",
 )
 _MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL)

@@ -173,8 +173,9 @@ def classification(conn, key):
     return dict(row) if row is not None else None
 
 
-def save_classification(conn, key, result):
-    conn.execute("INSERT OR IGNORE INTO distill_classifications VALUES (?, ?, ?)",
+def save_classification(conn, key, result, replace):
+    conflict = "REPLACE" if replace else "IGNORE"
+    conn.execute(f"INSERT OR {conflict} INTO distill_classifications VALUES (?, ?, ?)",
                  (key, result["profile"], result["confidence"]))
 
 
@@ -280,22 +281,34 @@ def _query_sources(conn, query, project):
 
 
 def next_item(conn):
+    now = time.time()
     row = conn.execute(
-        """SELECT i.job_id, i.item, i.source_json, j.profile, j.model FROM distill_job_items i
-           JOIN distill_jobs j USING(job_id) WHERE i.artifact_id IS NULL AND i.error_json IS NULL
-           ORDER BY j.created_at, i.job_id, i.item LIMIT 1""",
+        """SELECT i.job_id, i.item, i.source_json, j.profile, j.model, i.retry_count FROM distill_job_items i
+           JOIN distill_jobs j USING(job_id)
+           WHERE i.artifact_id IS NULL AND i.error_json IS NULL AND i.retry_at <= ?
+           ORDER BY j.created_at, i.job_id, i.item LIMIT 1""", (now,),
     ).fetchone()
     if row is None:
-        return {}
-    conn.execute("UPDATE distill_job_items SET started_at = ? WHERE job_id = ? AND item = ?",
-                 (time.time(), row[0], row[1]))
-    return {"job_id": row[0], "item": row[1], "request": {**json.loads(row[2]), "profile": row[3], "model": row[4]}}
+        wake_at = conn.execute(
+            "SELECT min(retry_at) FROM distill_job_items WHERE artifact_id IS NULL AND error_json IS NULL",
+        ).fetchone()[0]
+        return {} if wake_at is None else {"retry_in": max(0, wake_at - now)}
+    job_id, item, source, profile, model, retry_count = row
+    conn.execute("UPDATE distill_job_items SET started_at = ? WHERE job_id = ? AND item = ?", (now, job_id, item))
+    return {"job_id": job_id, "item": item, "retry_count": retry_count,
+            "request": {**json.loads(source), "profile": profile, "model": model}}
 
 
 def finish_item(conn, item, result):
     error = result.get("error")
-    conn.execute("UPDATE distill_job_items SET artifact_id = ?, error_json = ? WHERE job_id = ? AND item = ?",
-                 (result.get("artifact_id"), encode(error) if error else None, item["job_id"], item["item"]))
+    binding = item["job_id"], item["item"]
+    if error and error["code"] == "unavailable":
+        delay = min(600, 5 * 2 ** min(item["retry_count"], 7))
+        conn.execute("""UPDATE distill_job_items SET started_at = NULL, retry_at = ?, retry_count = retry_count + 1
+                        WHERE job_id = ? AND item = ?""", (time.time() + delay, *binding))
+    else:
+        conn.execute("UPDATE distill_job_items SET artifact_id = ?, error_json = ? WHERE job_id = ? AND item = ?",
+                     (result.get("artifact_id"), encode(error) if error else None, *binding))
     return {}
 
 
@@ -303,8 +316,9 @@ def job_status(conn, job_id):
     if conn.execute("SELECT 1 FROM distill_jobs WHERE job_id = ?", (job_id,)).fetchone() is None:
         raise DistillError("not_found", "distill job not found")
     items, succeeded, failed, started = [], 0, 0, False
-    for index, source, aid, error, start in conn.execute(
-        "SELECT item, source_json, artifact_id, error_json, started_at FROM distill_job_items WHERE job_id = ? ORDER BY item",
+    for index, source, aid, error, start, retry_at in conn.execute(
+        """SELECT item, source_json, artifact_id, error_json, started_at, retry_at
+           FROM distill_job_items WHERE job_id = ? ORDER BY item""",
         (job_id,),
     ):
         started |= start is not None
@@ -315,6 +329,8 @@ def job_status(conn, job_id):
         elif error is not None:
             failed += 1
             item.update(error=json.loads(error), status="failed")
+        elif start is None and retry_at:
+            item["retry_at"] = retry_at
         items.append(item)
     completed = succeeded + failed
     return {"job_id": job_id, "total": len(items), "completed": completed, "succeeded": succeeded,
