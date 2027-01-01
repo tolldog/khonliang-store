@@ -328,8 +328,8 @@ def _validate_low_confidence_words(words, length):
             raise DocumentInvalid("low_confidence_words items require text, prob, start, end, and alternatives")
         text, probability = word["text"], word["prob"]
         start, end, alternatives = word["start"], word["end"], word["alternatives"]
-        if not bounded_string(text):
-            raise DocumentInvalid("low_confidence_words text must be a string of at most 64 characters")
+        if not bounded_string(text) or not text:
+            raise DocumentInvalid("low_confidence_words text must be a nonempty string of at most 64 characters")
         if type(probability) not in (int, float) or not 0 <= probability <= 1:
             raise DocumentInvalid("low_confidence_words prob must be a number from 0 through 1")
         if type(start) is not int or type(end) is not int or not 0 <= start < end <= length:
@@ -806,22 +806,37 @@ class BlobStore:
             raise DocumentNotFound("blob registration or pinned version not found")
         return row
 
-    def backfill_registration_extractions(self, conn, *, dry_run=True):
+    def backfill_registration_extractions(self, connection, *, dry_run=True):
         duplicates = """SELECT body_hash FROM blob_registrations
                         GROUP BY body_hash HAVING count(*) > 1"""
         updated = created = 0
-        now = time.time()
-        with storage._write(conn):
-            for (digest,) in conn.execute(duplicates):
-                choices = extractions.selections(conn, digest)
-                if not choices:
-                    continue
-                for document_id, head, locator in extractions.registrations(conn, digest):
-                    changed, new = extractions.sync_registration(
-                        conn, document_id, head, locator, choices, now, dry_run=dry_run,
-                    )
-                    updated += changed
-                    created += new
+
+        def process(conn, digest):
+            nonlocal updated, created
+            choices = extractions.selections(conn, digest)
+            if not choices:
+                return
+            now = time.time()
+            for document_id, head, locator in extractions.registrations(conn, digest).fetchall():
+                changed, new = extractions.sync_registration(
+                    conn, document_id, head, locator, choices, now, dry_run=dry_run,
+                )
+                updated += changed
+                created += new
+
+        if dry_run:
+            with connection() as conn:
+                database = _file_database(conn)
+            if database is not None:
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
+                    for (digest,) in reader.execute(duplicates).fetchall():
+                        process(reader, digest)
+        else:
+            with connection() as conn:
+                digests = conn.execute(duplicates).fetchall()
+            for (digest,) in digests:
+                with connection() as conn, storage._write(conn):
+                    process(conn, digest)
         return {"dry_run": dry_run, "registrations_updated": updated, "versions_created": created}
 
     @staticmethod
@@ -917,7 +932,7 @@ class BlobStore:
             extractions.select_version(conn, doc, choice)
             extractions.move_head(conn, doc, head, version, now)
             shared = [choice]
-            for sibling, sibling_head, sibling_locator in extractions.registrations(conn, digest):
+            for sibling, sibling_head, sibling_locator in extractions.registrations(conn, digest).fetchall():
                 if sibling != doc:
                     extractions.sync_registration(conn, sibling, sibling_head, sibling_locator, shared, now)
             return result

@@ -1323,7 +1323,8 @@ class StoreAgent(BaseAgent):
         if type(dry_run) is not bool:
             return artifact_error("invalid", "dry_run must be a boolean")
         if action == "backfill_registration_extractions":
-            return await self._blob_call(self._blobs.backfill_registration_extractions, {"dry_run": dry_run})
+            return await self._blob_call(self._blobs.backfill_registration_extractions, {"dry_run": dry_run},
+                                         manages_connection=True)
         policy = self._lifecycle_policy
         if policy is None:
             return artifact_error("unavailable", "invalid Store lifecycle configuration")

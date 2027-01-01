@@ -3,7 +3,7 @@ from contextlib import closing
 
 import pytest
 
-from store.docs.search import deactivate_version
+from store.docs.search import deactivate_version, search_blobs
 from tests.test_blob_core import REGISTRATION, blob_agent, make_pdf
 
 pytestmark = pytest.mark.asyncio
@@ -118,7 +118,7 @@ async def test_low_confidence_word_validation_and_truncated_word_spans(blob_agen
     valid = {"text": "ö" * 64, "prob": 0.2, "start": 0, "end": 70, "alternatives": ["o" * 64]}
     for invalid in (
         None, [valid] * 51, [{**valid, "prob": True}], [{**valid, "prob": 1.1}],
-        [{**valid, "start": False}], [{**valid, "end": 71}], [{**valid, "text": "x" * 65}],
+        [{**valid, "start": False}], [{**valid, "end": 71}], [{**valid, "text": ""}], [{**valid, "text": "x" * 65}],
         [{**valid, "alternatives": ["a"] * 6}], [{**valid, "alternatives": ["a" * 65]}],
         [{**valid, "extra": 1}],
     ):
@@ -129,3 +129,36 @@ async def test_low_confidence_word_validation_and_truncated_word_spans(blob_agen
     assert published["created"]
     cached = await extraction(harness, registered)
     assert cached["pages"][0]["low_confidence_words"] == [valid]
+
+
+async def test_page_deduplication_uses_one_fts_scan_for_many_registrations(blob_agent):
+    harness, root, db = blob_agent
+    first = await harness.call("blob_put", {
+        **REGISTRATION, "path": str(make_pdf(root / "large-ledger.pdf", 60)),
+    })
+    for number in range(19):
+        linked = await harness.call("blob_link", {
+            **REGISTRATION, "blob_id": first["blob_id"], "owner": f"reader-{number}",
+        })
+        assert linked["registration_created"]
+    result = await publish(harness, first, *(
+        {"page_no": number, "text": "Ledger entry", "needs_review": False} for number in range(1, 61)
+    ))
+    assert len(result["sections"]) == 60
+
+    statements = []
+    with closing(sqlite3.connect(db)) as conn:
+        conn.set_trace_callback(statements.append)
+        page = search_blobs(conn, query="Ledger", limit=40)
+        conn.set_trace_callback(None)
+        assert page["truncated"] and len(page["hits"]) == 40
+        assert all(hit["document_id"] == first["document_id"] and hit["registrations"] == 20 for hit in page["hits"])
+        rest = search_blobs(conn, query="Ledger", limit=40, cursor=page["next_cursor"])
+        assert not rest["truncated"] and len(rest["hits"]) == 20
+        assert {hit["page"] for hit in (*page["hits"], *rest["hits"])} == set(range(1, 61))
+
+        match, = [sql for sql in statements if "JOIN doc_fts" in sql and "MATCH" in sql]
+        details = [detail for _, _, _, detail in conn.execute("EXPLAIN QUERY PLAN " + match)]
+        assert sum("DOC_FTS VIRTUAL TABLE" in detail.upper() for detail in details) == 1
+        assert not any("CORRELATED" in detail.upper() for detail in details)
+        assert sum("SELECT count(*) FROM blob_registrations" in sql for sql in statements) == 1
