@@ -238,7 +238,8 @@ def _blob_skills() -> list[Skill]:
          {**identifier, "page": {"type": "integer", "default": 1}, "max_px": {"type": "integer", "default": 512}}),
         ("blob_search", "List matching registrations or search OCR head pages with FTS5.",
          {"query": string, "project": string, "kind": string, "sensitivity": string, "mime": string,
-          "metadata": obj, "cursor": string, "limit": {"type": "integer", "default": 20}}),
+          "metadata": obj, "cursor": string, "limit": {"type": "integer", "default": 20},
+          "fuzzy": {"type": "boolean", "default": False, "description": "Allow OCR substitutions in plain-text terms."}}),
         ("blob_link", "Register an additional document for existing blob bytes.", {**identifier, **registration}),
         ("blob_unlink", "Remove one registration and its unheld versions.", {"document_id": required_string}),
         ("blob_gc", "Report or collect orphaned blobs past their grace period.",
@@ -537,7 +538,8 @@ class StoreAgent(BaseAgent):
                     "id": {"type": "string", "description": "Raw artifact ID (raw mode)."},
                     "pattern": {"type": "string", "description": "Regex/substring (raw mode)."},
                     "mode": {"type": "string", "description": "raw (default) or indexed."},
-                    "query": {"type": "string", "description": "FTS5 match expression (indexed mode)."},
+                    "query": {"type": "string", "description": "FTS5 expression, or plain text with fuzzy (indexed mode)."},
+                    "fuzzy": {"type": "boolean", "default": False, "description": "Allow OCR substitutions (indexed mode)."},
                     "project": {"type": "string", "description": "Indexed scope; required unless document_id is provided."},
                     "document_id": {"type": "string"},
                     "limit": {"type": "integer", "description": "Indexed hit limit (default 10, maximum 100)."},
@@ -889,6 +891,7 @@ class StoreAgent(BaseAgent):
             if indexed_search:
                 query = _required_string(args, "query")
                 limit = _int_arg(args, "limit", 10)
+                fuzzy = args.get("fuzzy", False)
             else:
                 identifiers.update({key: _optional_string(args, key) for key in (
                     "version_id", "body_hash", "cursor",
@@ -899,7 +902,7 @@ class StoreAgent(BaseAgent):
                     conn = local._connect()
                     try:
                         if indexed_search:
-                            return search(conn, query, limit=limit, budget=budget, **identifiers)
+                            return search(conn, query, limit=limit, budget=budget, fuzzy=fuzzy, **identifiers)
                         return retrieve(
                             conn, mode=mode, budget=budget,
                             path=args.get("path"), anchor=args.get("anchor"), **identifiers,
