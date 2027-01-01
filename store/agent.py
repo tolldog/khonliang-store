@@ -766,9 +766,10 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "store_maintenance",
-                "Report Store lifecycle candidates and reasons, or sweep them when enforcement is enabled. Defaults to dry run.",
+                "Report or sweep lifecycle candidates, or backfill OCR bindings for existing registrations. Defaults to dry run.",
                 {
-                    "action": {"type": "string", "enum": ["report", "sweep"], "default": "report"},
+                    "action": {"type": "string", "enum": ["report", "sweep", "backfill_registration_extractions"],
+                               "default": "report"},
                     "dry_run": {"type": "boolean", "default": True},
                 },
             ),
@@ -1317,10 +1318,12 @@ class StoreAgent(BaseAgent):
     async def handle_store_maintenance(self, args: dict[str, Any]) -> dict[str, Any]:
         action = args.get("action", "report")
         dry_run = args.get("dry_run", True)
-        if action not in ("report", "sweep"):
-            return artifact_error("invalid", "action must be report or sweep")
+        if action not in ("report", "sweep", "backfill_registration_extractions"):
+            return artifact_error("invalid", "action must be report, sweep, or backfill_registration_extractions")
         if type(dry_run) is not bool:
             return artifact_error("invalid", "dry_run must be a boolean")
+        if action == "backfill_registration_extractions":
+            return await self._blob_call(self._blobs.backfill_registration_extractions, {"dry_run": dry_run})
         policy = self._lifecycle_policy
         if policy is None:
             return artifact_error("unavailable", "invalid Store lifecycle configuration")

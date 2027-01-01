@@ -33,10 +33,10 @@ from urllib.parse import urljoin, urlsplit
 from PIL import Image
 
 from . import DocumentConflict, DocumentError, DocumentInvalid, DocumentNotFound, DocumentUnavailable
-from . import media, storage
+from . import extractions, media, storage
 from .packs import prepare_file_pack, restore_file_pack
 from .retrieve import budget_error, wire_size
-from .search import deactivate_version, index_version, init_search
+from .search import deactivate_version, init_search
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +49,7 @@ _KINDS = {"scan", "pdf", "map", "photo", "render"}
 _SENSITIVITIES = {"public", "private"}
 _ID = re.compile(r"blob_([0-9a-f]{24})")
 _SOURCE_FIELDS = {"url", "repository", "citation", "accessed_at"}
-_PAGE_FIELDS = ("confidence", "needs_review", "script_hint", "review_reason")
+_PAGE_FIELDS = ("confidence", "needs_review", "script_hint", "review_reason", "low_confidence_words")
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,9 +307,35 @@ def _register(conn, digest, mime, fields, now, *, deduplicate_unlocated: bool = 
     )
     conn.execute(
         """INSERT INTO blob_registrations(document_id, body_hash, kind, sensitivity, source_json, metadata_json)
-           VALUES (?, ?, ?, ?, ?, ?)""", (document_id, digest, kind, sensitivity, source, metadata),
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (document_id, digest, kind, sensitivity, source, metadata),
     )
+    choices = extractions.selections(conn, digest)
+    if choices:
+        extractions.sync_registration(conn, document_id, version_id, locator, choices, now)
     return document_id, True
+
+
+def _validate_low_confidence_words(words, length):
+    if not isinstance(words, list) or len(words) > 50:
+        raise DocumentInvalid("low_confidence_words must be an array of at most 50 words")
+
+    def bounded_string(value):
+        return isinstance(value, str) and len(value) <= 64
+
+    for word in words:
+        if not isinstance(word, dict) or word.keys() != {"text", "prob", "start", "end", "alternatives"}:
+            raise DocumentInvalid("low_confidence_words items require text, prob, start, end, and alternatives")
+        text, probability = word["text"], word["prob"]
+        start, end, alternatives = word["start"], word["end"], word["alternatives"]
+        if not bounded_string(text):
+            raise DocumentInvalid("low_confidence_words text must be a string of at most 64 characters")
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            raise DocumentInvalid("low_confidence_words prob must be a number from 0 through 1")
+        if type(start) is not int or type(end) is not int or not 0 <= start < end <= length:
+            raise DocumentInvalid("low_confidence_words spans must be valid character offsets in page text")
+        if not isinstance(alternatives, list) or len(alternatives) > 5 or not all(map(bounded_string, alternatives)):
+            raise DocumentInvalid("low_confidence_words alternatives must be up to 5 strings of at most 64 characters")
 
 
 def _near_duplicates(conn, digest, hashes) -> list[dict]:
@@ -780,14 +806,23 @@ class BlobStore:
             raise DocumentNotFound("blob registration or pinned version not found")
         return row
 
-    @staticmethod
-    def _latest(conn, document_id, digest, extractor, extractor_version):
-        return conn.execute(
-            """SELECT version_id, created_at, extraction_model FROM doc_versions
-               WHERE document_id = ? AND raw_sha256 = ? AND extractor = ? AND extractor_version = ?
-               AND extraction_selected_at IS NOT NULL ORDER BY extraction_selected_at DESC, rowid DESC LIMIT 1""",
-            (document_id, digest, extractor, extractor_version),
-        ).fetchone()
+    def backfill_registration_extractions(self, conn, *, dry_run=True):
+        duplicates = """SELECT body_hash FROM blob_registrations
+                        GROUP BY body_hash HAVING count(*) > 1"""
+        updated = created = 0
+        now = time.time()
+        with storage._write(conn):
+            for (digest,) in conn.execute(duplicates):
+                choices = extractions.selections(conn, digest)
+                if not choices:
+                    continue
+                for document_id, head, locator in extractions.registrations(conn, digest):
+                    changed, new = extractions.sync_registration(
+                        conn, document_id, head, locator, choices, now, dry_run=dry_run,
+                    )
+                    updated += changed
+                    created += new
+        return {"dry_run": dry_run, "registrations_updated": updated, "versions_created": created}
 
     @staticmethod
     def _page_rows(conn, version_id):
@@ -826,6 +861,8 @@ class BlobStore:
                 for key in ("script_hint", "review_reason"):
                     if page.get(key) is not None and (not isinstance(page[key], str) or len(page[key]) > 4096):
                         raise DocumentInvalid(f"{key} must be a string of at most 4096 characters")
+                if "low_confidence_words" in page:
+                    _validate_low_confidence_words(page["low_confidence_words"], len(text))
                 metadata = _json({**{key: page[key] for key in _PAGE_FIELDS if page.get(key) is not None}, "model": model})
                 body = text.encode("utf-8")
                 input_size += len(body) + len(metadata.encode())
@@ -837,9 +874,10 @@ class BlobStore:
                 ).fetchone():
                     missing[body_hash] = body
                 incoming[number] = body_hash, len(body), metadata
-            latest = self._latest(conn, doc, digest, extractor, extractor_version)
+            choices = extractions.selections(conn, digest, recipe=(extractor, extractor_version))
+            existing_pages = self._page_rows(conn, choices[0].version_id) if choices else ()
             union = {int(heading[5:]): (body_hash, size, metadata)
-                     for _, heading, body_hash, size, metadata in self._page_rows(conn, latest[0])} if latest else {}
+                     for _, heading, body_hash, size, metadata in existing_pages}
             union.update(incoming)
             entries = sorted(union.items())
             tree = hashlib.sha256()
@@ -847,22 +885,22 @@ class BlobStore:
             for entry in entries:
                 tree.update(_json(entry).encode())
             root = tree.hexdigest()
-            prior = conn.execute(
-                """SELECT version_id FROM doc_versions WHERE document_id = ? AND tree_hash = ? AND raw_sha256 = ?
-                   AND extractor = ? AND extractor_version = ? AND source_locator IS ?""",
-                (doc, root, digest, extractor, extractor_version, locator),
-            ).fetchone()
+            prior = extractions.binding(conn, doc, digest, root, extractor, extractor_version, locator)
             version = prior[0] if prior else f"ver_{secrets.token_hex(12)}"
             result = _bounded({"document_id": doc, "version_id": version, "created": prior is None,
                                "sections": [{"page_no": number, "ordinal": ordinal, "body_hash": body_hash}
                                             for ordinal, (number, (body_hash, _, _)) in enumerate(entries)]})
             now = time.time()
+            selected_at = (
+                choices[0].selected_at if choices and choices[0].tree_hash == root and version == head else now
+            )
+            created_at = now if prior is None else prior[2]
             if prior is None:
                 conn.execute(
                     """INSERT INTO doc_versions(version_id, document_id, tree_hash, raw_sha256, extractor,
                            extractor_version, source_locator, created_at, extraction_model, extraction_selected_at)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (version, doc, root, digest, extractor, extractor_version, locator, now, model, now),
+                    (version, doc, root, digest, extractor, extractor_version, locator, created_at, model, selected_at),
                 )
                 if missing:
                     storage.store_pack_bodies(conn, None, missing, now)
@@ -874,28 +912,34 @@ class BlobStore:
                       body_hash, hashlib.sha256(_json([number, body_hash]).encode()).hexdigest(), size, size, metadata)
                      for ordinal, (number, (body_hash, size, metadata)) in enumerate(entries)),
                 )
-            elif latest is None or version != latest[0]:
-                conn.execute("UPDATE doc_versions SET extraction_selected_at = ? WHERE version_id = ?", (now, version))
-            if version != head:
-                conn.execute("UPDATE documents SET head_version_id = ?, updated_at = ? WHERE document_id = ?",
-                             (version, now, doc))
-                index_version(conn, version, head)
+            choice = extractions.Selection(version, digest, root, extractor, extractor_version,
+                                            model, created_at, selected_at)
+            extractions.select_version(conn, doc, choice)
+            extractions.move_head(conn, doc, head, version, now)
+            shared = [choice]
+            for sibling, sibling_head, sibling_locator in extractions.registrations(conn, digest):
+                if sibling != doc:
+                    extractions.sync_registration(conn, sibling, sibling_head, sibling_locator, shared, now)
             return result
 
     def extraction(self, conn, *, extractor, extractor_version, pages=None, blob_id=None, document_id=None,
                    version_id=None):
         _str(extractor, "extractor", 128)
         _str(extractor_version, "extractor_version", 128)
-        doc, digest, _, _, count = self._target(conn, blob_id, document_id, version_id)
+        doc, digest, _, locator, count = self._target(conn, blob_id, document_id, version_id)
         wanted = None
         if pages is not None:
             if not isinstance(pages, list) or not pages:
                 raise DocumentInvalid("pages must be a nonempty array of page numbers")
             wanted = {_int(page, "page_no", 1, count) for page in pages}
-        latest = self._latest(conn, doc, digest, extractor, extractor_version)
-        if latest is None:
+        choices = extractions.selections(conn, digest, recipe=(extractor, extractor_version))
+        if not choices:
             raise DocumentNotFound("extraction not found")
-        version, created_at, model = latest
+        selected = choices[0]
+        local = extractions.binding(conn, doc, digest, selected.tree_hash, extractor, extractor_version, locator)
+        if local is None:
+            raise DocumentNotFound("selected extraction is not bound to this registration; run the registration backfill")
+        version, _, created_at = local
         records, sections = [], []
         remaining = RESPONSE_LIMIT
         for ordinal, heading, digest, size, metadata in self._page_rows(conn, version):
@@ -913,4 +957,4 @@ class BlobStore:
         if not records:
             raise DocumentNotFound("requested pages not found in extraction")
         return _bounded({"document_id": doc, "version_id": version, "created": False, "created_at": created_at,
-                         "model": model, "sections": sections, "pages": records})
+                         "model": selected.model, "sections": sections, "pages": records})
