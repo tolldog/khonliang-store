@@ -1,0 +1,66 @@
+name: county_history_bio
+version: 1
+description: "A biographical entry from a county or local history."
+classify_hints: ["county history","biographical sketch","early settlers","settled in","pioneer of"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    subject: {$ref: '#/$defs/fact'}
+    birth_date: {$ref: '#/$defs/fact'}
+    birth_place: {$ref: '#/$defs/fact'}
+    parents:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+    migrations:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          origin: {$ref: '#/$defs/fact'}
+          destination: {$ref: '#/$defs/fact'}
+          date: {$ref: '#/$defs/fact'}
+    marriages:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          spouse: {$ref: '#/$defs/fact'}
+          date: {$ref: '#/$defs/fact'}
+          place: {$ref: '#/$defs/fact'}
+    children: {type: array, items: {$ref: '#/$defs/fact'}}
+    occupations: {type: array, items: {$ref: '#/$defs/fact'}}
+    land: {type: array, items: {$ref: '#/$defs/fact'}}
+    offices: {type: array, items: {$ref: '#/$defs/fact'}}
+    church: {type: array, items: {$ref: '#/$defs/fact'}}
+    military: {type: array, items: {$ref: '#/$defs/fact'}}
+    cited_page: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Keep migrations and marriages separate. Record only the printed cited page, not the input page identifier."
+examples:
+  - text: "Biographical sketch: Olin Pike, a cooper, settled in Mill Hollow in 1862."
+    output: {"subject":{"value":"Olin Pike","evidence":"Biographical sketch: Olin Pike"},"occupations":[{"value":"cooper","evidence":"Olin Pike, a cooper"}]}

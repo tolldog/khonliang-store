@@ -40,6 +40,10 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 from store.artifacts import MAX_LIST_LIMIT, ArtifactBackend, ListResult, artifact_error
+from store.distill import catalog as distill_catalog, runner as distill_runner
+from store.distill.client import DistillConfig, DistillError
+from store.docs import DocumentError
+from store.docs.retrieve import DocumentResponseError
 from store.lifecycle import LifecyclePolicy, run_maintenance
 from store.schema import CREATED_AT_ORDER_KEY, migrate
 
@@ -60,6 +64,7 @@ _DISTILLER_VERSION = "v1"
 _DISTILLATION_KIND = "distillation"
 # Preserve the historical producer so imported Bus cache records keep hitting.
 _DISTILLATION_PRODUCER = "bus"
+_TYPED_DISTILLATION_PRODUCER = "store-typed"
 _MAX_CACHE_TTL_SECONDS = 365 * 24 * 3600
 _TTL_FORMAT = "%Y-%m-%dT%H:%M:%S.%fZ"
 _SQLITE_ISO_NOW = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
@@ -243,7 +248,7 @@ class LocalArtifactStore(ArtifactBackend):
     ) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(operation, *args)
-        except _AuthorityError as exc:
+        except (_AuthorityError, DistillError, DocumentError, DocumentResponseError) as exc:
             return artifact_error(exc.code, str(exc))
         except (ValueError, TypeError) as exc:
             return artifact_error("invalid", str(exc))
@@ -639,6 +644,75 @@ class LocalArtifactStore(ArtifactBackend):
             ))
             _increment_access(conn, ids)
             return {**ref, "distilled_artifact": meta, "digest": digest}
+
+    # -- Typed distill authority ------------------------------------------
+
+    async def distill_typed(self, config: DistillConfig, args: dict[str, Any], *, queue="default") -> dict[str, Any]:
+        return await self._run_authority(distill_runner.run, self, config, args, queue)
+
+    async def distill_search(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._run_authority(self._distill_read, distill_catalog.search, args)
+
+    async def distill_job_create(self, config: DistillConfig, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._run_authority(distill_runner.create_job, self, config, args)
+
+    async def distill_job_status(self, job_id: str) -> dict[str, Any]:
+        return await self._run_authority(self._distill_read, distill_catalog.job_status, job_id)
+
+    async def distill_job_next(self) -> dict[str, Any]:
+        return await self._run_authority(self._distill_write, distill_catalog.next_item)
+
+    async def distill_job_finish(self, item: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+        return await self._run_authority(self._distill_write, distill_catalog.finish_item, item, result)
+
+    def _distill_read(self, operation, *args):
+        with self._lock:
+            return operation(self._connect(), *args)
+
+    def _distill_write(self, operation, *args):
+        with self._write_transaction() as conn:
+            return operation(conn, *args)
+
+    def _reuse_typed_distill(self, entry, source, key, classification):
+        result = json.loads(entry["content"])
+        if entry["same_source"]:
+            return _typed_distill_response(result, classification, cached=True)
+        # A content match is safe to reuse, but never return a different document's
+        # artifact ID, provenance, or search hit. Publish under this source binding.
+        return self._save_typed_distill(source, key, result, classification, True, reused=True)
+
+    def _save_typed_distill(self, source, key, result, classification, cache, *, reused=False):
+        with self._write_transaction() as conn:
+            if cache:
+                entry = distill_catalog.cache_entry(conn, key, source)
+                if entry is not None:
+                    result = json.loads(entry["content"])
+                    if entry["same_source"]:
+                        return _typed_distill_response(result, classification, cached=True)
+                    reused = True
+            if ((source.artifact_id and not _artifact_exists(conn, source.artifact_id))
+                    or (source.version_id and conn.execute(
+                        "SELECT 1 FROM doc_versions WHERE version_id = ?", (source.version_id,),
+                    ).fetchone() is None)):
+                raise _AuthorityError("not_found", "distill source no longer exists")
+            aid = _allocate_id(conn)
+            payload = _typed_distill_response({**result, "artifact_id": aid}, classification, cached=False)
+            metadata = {
+                "profile": payload["profile"], "profile_version": payload["profile_version"], "model": payload["model"],
+                "document_id": source.document_id, "version_id": source.version_id, "pages": list(source.pages),
+                "source_key": source.source_key, "source_artifact_id": source.artifact_id, "project": source.project,
+                "cache_key": key, "needs_review": source.needs_review,
+            }
+            content = distill_catalog.encode(payload)
+            size, sha = _content_digest(content.encode("utf-8"))
+            _insert_artifact(conn, _Artifact(
+                aid, content, size, sha, _DISTILLATION_KIND, f"Distillation of {source.title}",
+                _TYPED_DISTILLATION_PRODUCER, content_type="application/json",
+                metadata=distill_catalog.encode(metadata), source_artifacts=distill_catalog.encode(source.artifacts),
+            ))
+            distill_catalog.index_record(conn, aid, source, payload["profile"], payload["record"])
+            _increment_access(conn, source.artifacts)
+        return {**payload, "cached": reused}
 
     # -- ArtifactBackend reads -------------------------------------------
 
@@ -1058,6 +1132,15 @@ class LocalArtifactStore(ArtifactBackend):
 # ---------------------------------------------------------------------------
 # helpers (private — module-internal, not part of the ABC contract)
 # ---------------------------------------------------------------------------
+
+
+def _typed_distill_response(result, classification, *, cached):
+    response = {**result, "cached": cached}
+    if classification is None:
+        response.pop("classification", None)
+    else:
+        response["classification"] = classification
+    return response
 
 
 def _utf8(content: Any) -> bytes:

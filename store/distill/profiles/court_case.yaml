@@ -1,0 +1,53 @@
+name: court_case
+version: 1
+description: "Court dockets, pleadings, cases, or orders outside estate administration."
+classify_hints: ["plaintiff","defendant","subpoena","docket","circuit court","case no."]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    parties:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          role: {$ref: '#/$defs/fact'}
+    case_number: {$ref: '#/$defs/fact'}
+    case_type: {$ref: '#/$defs/fact'}
+    court: {$ref: '#/$defs/fact'}
+    term: {$ref: '#/$defs/fact'}
+    dates:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          event: {$ref: '#/$defs/fact'}
+          date: {$ref: '#/$defs/fact'}
+    subject: {$ref: '#/$defs/fact'}
+    land_described: {type: array, items: {$ref: '#/$defs/fact'}}
+    witnesses_subpoenaed: {type: array, items: {$ref: '#/$defs/fact'}}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Record explicit party roles; distinguish subpoenaed witnesses from parties. Do not infer a disposition."
+examples:
+  - text: "Ira Brook, plaintiff, v. Mae Holt, defendant."
+    output: {"parties":[{"name":{"value":"Mae Holt","evidence":"Mae Holt, defendant"},"role":{"value":"defendant","evidence":"Mae Holt, defendant"}}]}

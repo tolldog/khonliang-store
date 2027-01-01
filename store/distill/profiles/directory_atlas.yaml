@@ -1,0 +1,54 @@
+name: directory_atlas
+version: 1
+description: "A directory listing or an atlas plate identifying residents, addresses, or parcels."
+classify_hints: ["city directory","business directory","atlas plate","directory of","plat atlas"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    entries:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          address: {$ref: '#/$defs/fact'}
+          parcel: {$ref: '#/$defs/fact'}
+          occupation: {$ref: '#/$defs/fact'}
+    atlas_plates:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          owner: {$ref: '#/$defs/fact'}
+          section: {$ref: '#/$defs/fact'}
+          township: {$ref: '#/$defs/fact'}
+          range: {$ref: '#/$defs/fact'}
+          acres: {$ref: '#/$defs/fact'}
+          plate: {$ref: '#/$defs/fact'}
+    publication_date: {$ref: '#/$defs/fact'}
+    place: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Associate each address, occupation, section, and acreage only with the individual entry to which it belongs."
+examples:
+  - text: "City directory: Nia Glen, baker, 17 Linden Lane."
+    output: {"entries":[{"name":{"value":"Nia Glen","evidence":"Nia Glen, baker"},"occupation":{"value":"baker","evidence":"Nia Glen, baker"},"address":{"value":"17 Linden Lane","evidence":"17 Linden Lane"}}]}

@@ -1,0 +1,49 @@
+name: census
+version: 1
+description: "A census or household enumeration schedule."
+classify_hints: ["enumeration district","household","enumerated","census","head of household"]
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    household_rows:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          name: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+          age: {$ref: '#/$defs/fact'}
+          sex: {$ref: '#/$defs/fact'}
+          race: {$ref: '#/$defs/fact'}
+          birthplace: {$ref: '#/$defs/fact'}
+          occupation: {$ref: '#/$defs/fact'}
+          literacy: {$ref: '#/$defs/fact'}
+          father_birthplace: {$ref: '#/$defs/fact'}
+          mother_birthplace: {$ref: '#/$defs/fact'}
+    place: {$ref: '#/$defs/fact'}
+    enumeration_district: {$ref: '#/$defs/fact'}
+    date: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Keep household entries in row order. Do not fill blanks, infer relationships, or modernize race or literacy labels."
+examples:
+  - text: "Enumeration district 14. Hettie Brae, head, age 36."
+    output: {"enumeration_district":{"value":"14","evidence":"Enumeration district 14"},"household_rows":[{"name":{"value":"Hettie Brae","evidence":"Hettie Brae"},"relationship":{"value":"head","evidence":"Hettie Brae, head"}}]}

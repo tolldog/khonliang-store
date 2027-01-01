@@ -1,0 +1,322 @@
+"""SQLite reads and writes for typed distill, called with the Store lock held."""
+
+from dataclasses import dataclass
+import json
+import re
+import sqlite3
+import time
+from uuid import uuid4
+
+from store.distill.client import DistillError
+from store.distill.evidence import Page, facts
+from store.docs import storage
+from store.docs.blobs import _lookup
+from store.docs.search import _fts_error
+
+_PAGE = re.compile(r"Page ([1-9][0-9]*)\Z")
+
+
+def encode(data) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def text_arg(args, name, *, empty=False):
+    value = args.get(name)
+    if value is None:
+        return None
+    if not isinstance(value, str) or (not empty and not value.strip()):
+        raise DistillError("invalid", f"{name} must be a {'string' if empty else 'nonempty string'}")
+    return value
+
+
+def pages_arg(args) -> tuple[int, ...] | None:
+    page, pages = args.get("page"), args.get("pages")
+    if page is not None:
+        if pages is not None:
+            raise DistillError("invalid", "provide either page or pages, not both")
+        pages = [page]
+    if pages is None:
+        return None
+    if (not isinstance(pages, list) or not pages
+            or any(type(number) is not int or not 1 <= number < 2**63 for number in pages)):
+        raise DistillError("invalid", "pages must be a nonempty array of positive integers")
+    return tuple(sorted(set(pages)))
+
+
+@dataclass(frozen=True)
+class Selector:
+    id: str | None
+    document_id: str | None
+    blob_id: str | None
+    version_id: str | None
+    pages: tuple[int, ...] | None
+
+    @classmethod
+    def from_args(cls, args):
+        ids = {key: text_arg(args, key) for key in ("id", "document_id", "blob_id", "version_id")}
+        if sum(ids[key] is not None for key in ("id", "document_id", "blob_id")) != 1:
+            raise DistillError("invalid", "provide exactly one of id, document_id or blob_id")
+        if ids["version_id"] is not None and ids["document_id"] is None:
+            raise DistillError("invalid", "version_id requires document_id")
+        return cls(**ids, pages=pages_arg(args))
+
+
+@dataclass(frozen=True)
+class Source:
+    source_key: str
+    title: str
+    project: str | None
+    document_id: str | None
+    version_id: str | None
+    artifact_id: str | None
+    page_rows: tuple[tuple[int, str, bool], ...]
+    artifacts: tuple[str, ...]
+
+    @property
+    def pages(self) -> tuple[int, ...]:
+        return tuple(row[0] for row in self.page_rows) if self.artifact_id is None else (1,)
+
+    @property
+    def needs_review(self) -> bool:
+        return any(row[2] for row in self.page_rows)
+
+
+def resolve(conn, selector: Selector) -> Source:
+    if selector.id is not None:
+        if selector.pages not in (None, (1,)):
+            raise DistillError("not_found", "a text artifact has only page 1")
+        row = conn.execute("""SELECT title, sha256, CASE WHEN json_valid(metadata)
+                              THEN json_extract(metadata, '$.project') END
+                              FROM artifacts WHERE id = ?""", (selector.id,)).fetchone()
+        if row is None:
+            raise DistillError("not_found", "source artifact not found")
+        title, sha, project = row
+        return Source(sha, title, project if isinstance(project, str) else None, None, None,
+                      selector.id, (), (selector.id,))
+
+    document = selector.document_id
+    if selector.blob_id is not None:
+        digest = _lookup(conn, selector.blob_id)[0]
+        row = conn.execute(
+            """SELECT d.document_id FROM blob_registrations r JOIN documents d USING(document_id)
+               WHERE r.body_hash = ? ORDER BY d.rowid LIMIT 1""", (digest,),
+        ).fetchone()
+        if row is None:
+            raise DistillError("not_found", "blob registration not found")
+        document = row[0]
+    result = conn.execute(
+        """SELECT d.title, d.project, v.version_id, v.tree_hash, v.raw_artifact_id
+           FROM documents d JOIN doc_versions v
+             ON v.document_id = d.document_id AND v.version_id = coalesce(?, d.head_version_id)
+           WHERE d.document_id = ?""", (selector.version_id, document),
+    ).fetchone()
+    if result is None:
+        raise DistillError("not_found", "document extraction version not found")
+    title, project, version, tree_hash, raw_artifact = result
+    wanted = set(selector.pages) if selector.pages is not None else None
+    found = {}
+    for heading, body, metadata in conn.execute(
+        """SELECT heading, body_hash, page_metadata_json FROM doc_sections
+           WHERE version_id = ? AND heading LIKE 'Page %' ORDER BY ordinal""", (version,),
+    ):
+        number = _page(heading)
+        if number is None or (wanted is not None and number not in wanted):
+            continue
+        if number in found:
+            raise DistillError("invalid", "document extraction has duplicate page headings")
+        found[number] = (number, body, bool(json.loads(metadata).get("needs_review")) if metadata else False)
+    if not found or (wanted is not None and wanted - found.keys()):
+        raise DistillError("not_found", "requested pages were not found in the document extraction")
+    sources = tuple(row[0] for row in conn.execute(
+        """SELECT raw_artifact_id FROM doc_version_sources JOIN artifacts ON artifacts.id = raw_artifact_id
+           WHERE version_id = ? ORDER BY raw_artifact_id""", (version,),
+    ))
+    if raw_artifact and raw_artifact not in sources:
+        sources = (raw_artifact, *sources)
+    return Source(tree_hash, title or document, project, document, version, None,
+                  tuple(found[num] for num in sorted(found)), sources)
+
+
+def _page(heading):
+    match = _PAGE.fullmatch(heading or "")
+    if match and len(match[1]) <= 19 and (page := int(match[1])) < 2**63:
+        return page
+    return None
+
+
+def read_pages(conn, source: Source) -> list[Page]:
+    if source.artifact_id is None:
+        return [Page(number, storage.read_body(conn, body).decode("utf-8"), review)
+                for number, body, review in source.page_rows]
+    row = conn.execute("SELECT content FROM artifacts WHERE id = ?", (source.artifact_id,)).fetchone()
+    if row is None:
+        raise DistillError("not_found", "source artifact not found")
+    try:
+        content = row[0] if isinstance(row[0], str) else row[0].decode("utf-8")
+    except UnicodeDecodeError:
+        raise DistillError("invalid", "typed distill requires UTF-8 source text") from None
+    return [Page(1, content)]
+
+
+def cache_entry(conn, key: str, source: Source):
+    return conn.execute(
+        """SELECT id, content, (json_extract(metadata, '$.version_id') IS ?
+                             AND json_extract(metadata, '$.source_artifact_id') IS ?) AS same_source
+           FROM artifacts WHERE kind = 'distillation' AND producer = 'store-typed' AND json_valid(metadata)
+             AND json_extract(metadata, '$.cache_key') = ?
+           ORDER BY same_source DESC, rowid DESC LIMIT 1""", (source.version_id, source.artifact_id, key),
+    ).fetchone()
+
+
+def classification(conn, key):
+    row = conn.execute("SELECT profile, confidence FROM distill_classifications WHERE cache_key = ?", (key,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def save_classification(conn, key, result):
+    conn.execute("INSERT OR IGNORE INTO distill_classifications VALUES (?, ?, ?)",
+                 (key, result["profile"], result["confidence"]))
+
+
+def index_record(conn, aid, source, profile, record):
+    def rows():
+        for path, fact in facts(record):
+            span, value = fact["span"], fact["value"]
+            encoded = encode(value)
+            yield (aid, source.document_id, source.version_id, span["page"], profile, path,
+                   value if isinstance(value, str) else encoded, encoded, span["start"], span["end"])
+    conn.executemany("""INSERT INTO distill_fields(artifact_id, document_id, version_id, page, profile,
+                           path, value, value_json, span_start, span_end) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", rows())
+
+
+def _query_arg(args):
+    query = text_arg(args, "query")
+    if query is not None and (len(query) > 1024 or "\x00" in query):
+        raise DistillError("invalid", "query must be 1–1024 characters of FTS5 syntax")
+    return query
+
+
+def search(conn, args):
+    query = _query_arg(args)
+    limit = args.get("limit", 20)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise DistillError("invalid", "limit must be between 1 and 100")
+    params, conditions = [], []
+    if query is not None:
+        conditions.append("distill_fts MATCH ?")
+        params.append(query)
+    for key, clause in (("field", "f.path = ?"), ("value", "instr(lower(f.value), lower(?)) > 0"),
+                        ("profile", "f.profile = ?"), ("project", "json_extract(a.metadata, '$.project') = ?")):
+        value = text_arg(args, key)
+        if value is not None:
+            conditions.append(clause)
+            params.append(value)
+    join = "JOIN distill_fts ON distill_fts.rowid = f.rowid" if query is not None else ""
+    if args.get("project") is not None:
+        join += " JOIN artifacts a ON a.id = f.artifact_id"
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    rank = "bm25(distill_fts), " if query is not None else ""
+    try:
+        rows = conn.execute(
+            f"""SELECT f.artifact_id, f.document_id, f.version_id, f.page, f.path,
+                       f.value_json, f.span_start, f.span_end FROM distill_fields f {join} {where}
+                ORDER BY {rank}f.rowid DESC LIMIT ?""", (*params, limit),
+        )
+        return {"hits": [{"artifact_id": aid, "document_id": doc, "version_id": ver, "page": page,
+                          "path": path, "value": json.loads(value), "span": {"page": page, "start": start, "end": end}}
+                         for aid, doc, ver, page, path, value, start, end in rows]}
+    except sqlite3.OperationalError as exc:
+        _fts_error(exc)
+        raise
+
+
+def create_job(conn, args, profile, model):
+    ids, query = args.get("ids"), _query_arg(args)
+    project = text_arg(args, "project")
+    direct = args.get("document_id") is not None or args.get("blob_id") is not None
+    if sum((ids is not None, query is not None, direct)) != 1 or (query is not None) != (project is not None):
+        raise DistillError("invalid", "provide exactly one of ids, document_id, blob_id or query with project")
+    if args.get("id") is not None:
+        raise DistillError("invalid", "use ids for an artifact batch")
+    if not direct and (pages_arg(args) is not None or args.get("version_id") is not None):
+        raise DistillError("invalid", "page and version selectors require a document or blob batch")
+    if ids is not None:
+        if not isinstance(ids, list) or any(not isinstance(aid, str) or not aid.strip() for aid in ids):
+            raise DistillError("invalid", "ids must be a nonempty array of artifact IDs")
+        sources = [{"id": aid} for aid in ids]
+    elif direct:
+        source = resolve(conn, Selector.from_args(args))
+        sources = [{"document_id": source.document_id, "version_id": source.version_id, "page": p}
+                   for p in source.pages]
+    else:
+        sources = _query_sources(conn, query, project)
+    if not sources:
+        raise DistillError("not_found" if query else "invalid", "batch has no source items")
+    job_id = f"dj_{uuid4().hex}"
+    conn.execute("INSERT INTO distill_jobs VALUES (?, ?, ?, ?)", (job_id, profile, model, time.time()))
+    conn.executemany("INSERT INTO distill_job_items(job_id, item, source_json) VALUES (?, ?, ?)",
+                     ((job_id, index, encode(source)) for index, source in enumerate(sources)))
+    return {"job_id": job_id, "items": len(sources)}
+
+
+def _query_sources(conn, query, project):
+    if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
+        return []
+    try:
+        rows = conn.execute(
+            """SELECT d.document_id, v.version_id, s.heading FROM doc_fts
+               JOIN doc_search_rows r ON r.rowid = doc_fts.rowid AND r.active = 1
+               JOIN doc_versions v ON v.version_id = r.version_id
+               JOIN documents d ON d.document_id = v.document_id AND d.head_version_id = v.version_id
+               JOIN doc_sections s ON s.version_id = r.version_id AND s.ordinal = r.ordinal
+               WHERE doc_fts MATCH ? AND d.project = ?
+               ORDER BY bm25(doc_fts, 4.0, 1.0), d.document_id, s.ordinal""", (query, project),
+        )
+        return [{"document_id": doc, "version_id": ver, **({"page": page} if page else {})}
+                for doc, ver, page in dict.fromkeys((doc, ver, _page(heading)) for doc, ver, heading in rows)]
+    except sqlite3.OperationalError as exc:
+        _fts_error(exc)
+        raise
+
+
+def next_item(conn):
+    row = conn.execute(
+        """SELECT i.job_id, i.item, i.source_json, j.profile, j.model FROM distill_job_items i
+           JOIN distill_jobs j USING(job_id) WHERE i.artifact_id IS NULL AND i.error_json IS NULL
+           ORDER BY j.created_at, i.job_id, i.item LIMIT 1""",
+    ).fetchone()
+    if row is None:
+        return {}
+    conn.execute("UPDATE distill_job_items SET started_at = ? WHERE job_id = ? AND item = ?",
+                 (time.time(), row[0], row[1]))
+    return {"job_id": row[0], "item": row[1], "request": {**json.loads(row[2]), "profile": row[3], "model": row[4]}}
+
+
+def finish_item(conn, item, result):
+    error = result.get("error")
+    conn.execute("UPDATE distill_job_items SET artifact_id = ?, error_json = ? WHERE job_id = ? AND item = ?",
+                 (result.get("artifact_id"), encode(error) if error else None, item["job_id"], item["item"]))
+    return {}
+
+
+def job_status(conn, job_id):
+    if conn.execute("SELECT 1 FROM distill_jobs WHERE job_id = ?", (job_id,)).fetchone() is None:
+        raise DistillError("not_found", "distill job not found")
+    items, succeeded, failed, started = [], 0, 0, False
+    for index, source, aid, error, start in conn.execute(
+        "SELECT item, source_json, artifact_id, error_json, started_at FROM distill_job_items WHERE job_id = ? ORDER BY item",
+        (job_id,),
+    ):
+        started |= start is not None
+        item = {"item": index, **json.loads(source), "status": "running" if start is not None else "pending"}
+        if aid is not None:
+            succeeded += 1
+            item.update(artifact_id=aid, status="succeeded")
+        elif error is not None:
+            failed += 1
+            item.update(error=json.loads(error), status="failed")
+        items.append(item)
+    completed = succeeded + failed
+    return {"job_id": job_id, "total": len(items), "completed": completed, "succeeded": succeeded,
+            "failed": failed, "status": "completed" if completed == len(items) else ("running" if started else "queued"),
+            "items": items}

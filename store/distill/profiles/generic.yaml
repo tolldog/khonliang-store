@@ -1,0 +1,49 @@
+name: generic
+version: 1
+description: "General text that does not fit a more specific profile."
+classify_hints: []
+schema:
+  type: object
+  additionalProperties: false
+  properties:
+    people: {type: array, items: {$ref: '#/$defs/fact'}}
+    places: {type: array, items: {$ref: '#/$defs/fact'}}
+    dates:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          date: {$ref: '#/$defs/fact'}
+          event: {$ref: '#/$defs/fact'}
+    relationships:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        properties:
+          person: {$ref: '#/$defs/fact'}
+          related_person: {$ref: '#/$defs/fact'}
+          relationship: {$ref: '#/$defs/fact'}
+  $defs:
+    fact:
+      anyOf:
+        - type: 'null'
+        - type: object
+          required: [value, evidence, span]
+          additionalProperties: false
+          properties:
+            value: {type: string, minLength: 1}
+            evidence: {type: string, minLength: 1}
+            span:
+              type: object
+              required: [page, start, end]
+              additionalProperties: false
+              properties:
+                page: {type: integer, minimum: 1}
+                start: {type: integer, minimum: 0}
+                end: {type: integer, minimum: 1}
+prompt: "Extract explicit people, places, dates, and relationships. Do not infer connections between co-mentioned people."
+examples:
+  - text: "Tessa Firth and her brother Milo met at Cedar Wharf."
+    output: {"people":[{"value":"Tessa Firth","evidence":"Tessa Firth"}],"places":[{"value":"Cedar Wharf","evidence":"at Cedar Wharf"}]}
