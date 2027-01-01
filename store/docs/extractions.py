@@ -120,4 +120,3 @@ def registrations(conn, digest):
         """SELECT d.document_id, d.head_version_id, d.source_locator FROM blob_registrations r
            JOIN documents d USING(document_id) WHERE r.body_hash = ? ORDER BY d.rowid""", (digest,),
     )
-PY
