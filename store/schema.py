@@ -234,9 +234,36 @@ _DISTILL_NORMALIZATION = (
     """CREATE INDEX idx_distill_fields_date ON distill_fields(path, normalized_date_start, normalized_date_end)
        WHERE normalized_date_start IS NOT NULL""",
 )
+_REVIEW = (
+    """CREATE TABLE review_items (
+        item_id TEXT PRIMARY KEY, owner_agent TEXT NOT NULL, kind TEXT NOT NULL,
+        confidence REAL NOT NULL CHECK(confidence BETWEEN 0 AND 1), status TEXT NOT NULL,
+        version INTEGER NOT NULL CHECK(version > 0), payload_json TEXT NOT NULL
+    )""",
+    """CREATE TABLE review_verdicts (
+        seq INTEGER PRIMARY KEY, verdict_id TEXT NOT NULL UNIQUE,
+        item_id TEXT NOT NULL REFERENCES review_items(item_id), reviewer TEXT NOT NULL,
+        kind TEXT NOT NULL, band TEXT NOT NULL, action TEXT NOT NULL,
+        decided_at REAL NOT NULL, previous_json TEXT NOT NULL, edited_json TEXT NOT NULL,
+        note TEXT NOT NULL
+    )""",
+    """CREATE TRIGGER review_verdicts_no_update BEFORE UPDATE ON review_verdicts
+       BEGIN SELECT RAISE(ABORT, 'review verdicts are immutable'); END""",
+    """CREATE TRIGGER review_verdicts_no_delete BEFORE DELETE ON review_verdicts
+       BEGIN SELECT RAISE(ABORT, 'review verdicts are immutable'); END""",
+    "CREATE INDEX idx_review_verdicts_item ON review_verdicts(item_id, seq DESC)",
+    "CREATE INDEX idx_review_verdicts_reviewer ON review_verdicts(reviewer, seq DESC)",
+    """CREATE TABLE review_delivery (
+        seq INTEGER PRIMARY KEY REFERENCES review_verdicts(seq),
+        attempted INTEGER NOT NULL DEFAULT 0, next_attempt REAL NOT NULL,
+        delivered_at REAL, last_error TEXT, error_message TEXT
+    )""",
+    """CREATE INDEX idx_review_delivery_pending ON review_delivery(next_attempt, seq)
+       WHERE delivered_at IS NULL AND last_error IS NOT 'stale' AND last_error IS NOT 'permanent'""",
+)
 _MIGRATIONS = (
-    _LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL, _DERIVED_BLOB_DOCUMENTS,
-    _DISTILL_NORMALIZATION,
+    _LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE, _BLOB_MEDIA, _TYPED_DISTILL,
+    _DERIVED_BLOB_DOCUMENTS, _DISTILL_NORMALIZATION, _REVIEW,
 )
 
 

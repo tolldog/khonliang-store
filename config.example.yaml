@@ -58,4 +58,5 @@ lifecycle:
 # The viewer uses plain HTTP and has no authentication; do not expose
 # it publicly.
 # viewer:
-#   host: 192.168.1.10
+#   host: 192.168.1.10  # artifact viewer only
+#   reviewer: "Alex"   # enables the separate loopback-only review viewer

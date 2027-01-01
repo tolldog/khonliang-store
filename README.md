@@ -371,6 +371,144 @@ address and restart the agent. The viewer serves plain HTTP without
 authentication; don't expose it to the public internet or share
 session URLs beyond their intended audience.
 
+## Review queue
+
+Review requires `artifacts.backend: local` or `composite`. Set
+`viewer.reviewer: "Alex Rivera"` and call `store.review_open()` to get the queue
+URL. The review listener binds only `127.0.0.1`, regardless of `viewer.host`.
+On a headless host, forward the **same** port over SSH and open the returned URL
+locally. Review assumes a trusted local user and Bus; there is no sign-in. The
+configured name is recorded on every verdict. Pages load no third-party assets
+and POSTs require the current browser session's CSRF token.
+
+The queue sorts lowest confidence first. Filter by owner, kind, confidence band,
+or status. On an item, press <kbd>C</kbd> to confirm, <kbd>R</kbd> to reject,
+<kbd>D</kbd> to defer, or <kbd>N</kbd> for the next matching item. History can be
+filtered by item or reviewer. Calibration is the fraction of agreeing pairs
+of distinct reviewers, grouped by kind and confidence band (`low` < 0.5,
+`medium` < 0.8, otherwise `high`). It compares each reviewer's latest
+non-deferred judgment of the same item and proposed fields within that band.
+Edits agree only when the submitted values match. A single reviewer's verdicts
+yield “Not enough judgments,” not 100% agreement.
+
+### Owner contract (push)
+
+Owners push items on the trusted Bus; the Store does not poll owners.
+Call `store.review_publish(items: ReviewItem[])` (1–100 per atomic batch):
+
+```json
+{
+  "item_id": "genealogy-primary:person:123",
+  "owner_agent": "genealogy-primary",
+  "kind": "person_name",
+  "title": "Name in registry",
+  "confidence": 0.42,
+  "status": "pending",
+  "summary": "Verify the name from the source.",
+  "fields": {"name": "A. Stone", "year": 1893},
+  "sources": ["blob_0123456789abcdef01234567"],
+  "actions": ["confirm", "reject", "edit", "defer"],
+  "created_at": 1800000000,
+  "field_schema": {
+    "type": "object",
+    "properties": {"name": {"type": "string", "minLength": 1}},
+    "required": ["name"]
+  }
+}
+```
+
+`created_at` is UTC epoch seconds; `confidence` is a number from 0 through 1.
+`item_id` is globally unique and `owner_agent` is the exact Bus agent ID.
+The owner and kind of an existing item cannot change. IDs, kind and status use
+up to 160 ASCII letters, digits, dots, underscores, colons, or hyphens, beginning
+with an alphanumeric character. `store-ocr` and the `ocr_review_` prefix are reserved.
+`fields` is a JSON object. `sources` lists blob IDs, artifact IDs, or HTTP(S)
+links (never fetched as review assets). `actions` is a unique subset of the
+four shown. Only `pending` and `deferred` items accept decisions. All shown
+fields except `field_schema` are required. `edit` requires a Draft 2020-12
+object `field_schema` with named `properties` for the editable fields only.
+Reference keywords, custom dialects, and regex keywords are not supported.
+The Store validates the proposed editable values merged with the submitted edit.
+
+Publishing returns `{items: [{item_id, status, version}]}`. Version starts at 1.
+Replaying an identical publication is a no-op, even after a decision. Changed
+publications increment the version. To reopen an unchanged proposal, publish
+`status: "pending"` with `expected_version` equal to the current Store version.
+A stale `expected_version` returns an error and `current` state without changing
+the batch. `store.review_list(owner_agent?, kind?, band?, status?, offset?, include_text?)`
+returns items, versions, band `counts`, and `next_offset`. Responses are capped at
+the Store response limit; use `next_offset` even when the page has fewer than 50
+items. OCR page text is omitted unless `include_text: true`. The default status
+filter is unset; `open` selects pending and needs-re-review items.
+
+### Verdict delivery
+
+The Store appends the verdict and previous values before contacting the owner.
+An edit is a decision, not a direct write to owner data. If the displayed
+`expected_status` or `expected_version` changed, the browser POST returns HTTP
+409 with the current state and records no decision. An identical re-submit
+with the same `verdict_id` returns the original decision without appending
+another verdict, even after the item changed. Other reuse of the ID is rejected.
+
+Each external owner implements `review_apply(verdict: object)`. Its argument is:
+
+```json
+{
+  "verdict_id": "a-unique-store-verdict-id",
+  "item_id": "genealogy-primary:person:123",
+  "owner_agent": "genealogy-primary",
+  "action": "edit",
+  "edited_fields": {"name": "Ada Stone"},
+  "note": "Compared with the scan.",
+  "reviewer": "Alex Rivera",
+  "decided_at": 1800000100,
+  "expected_status": "pending",
+  "expected_version": 1,
+  "previous": {
+    "status": "pending",
+    "version": 1,
+    "confidence": 0.42,
+    "fields": {"name": "A. Stone", "year": 1893}
+  }
+}
+```
+
+`expected_status` and `expected_version` describe the Store snapshot, not the
+owner's DB version. Compare `previous.fields` or your own revision mapping with
+the current proposal. Persist `verdict_id` atomically with the owner's write so
+repeated deliveries have one effect. Non-edit actions use `edited_fields: {}`.
+The owner may record `defer` without changing the proposal. Return one of:
+
+| Owner result | Store behavior |
+| --- | --- |
+| `{"applied": true}` | Delivered. Also return this for an already applied `verdict_id`. |
+| `{"applied": false, "error": {"code": "unavailable", "message": "…"}}` | Pending and visible. Transport failures and timeouts behave the same way. Retries after 5, 10, 20, 40, 80, 160, then 300 seconds between attempts; pending deliveries survive restart. |
+| `{"applied": false, "error": {"code": "stale", "message": "…"}}` | Mark the verdict stale; do not retry. If the Store item has not already moved on, increment its version and return it to the open queue as `needs_review`. Publish the current proposal to reopen it. |
+| `{"applied": false, "error": {"code": "permanent", "message": "…"}}` | Mark the verdict failed and show the owner's message. The reviewer can retry that same verdict only if no newer verdict for the item has been delivered; no automatic retry. Invalid owner responses are also marked failed. |
+
+Pending deliveries for an item are attempted in order. Routes:
+
+- `GET /review` — queue.
+- `GET /review/item/<item_id>` — sources, fields, actions and delivery issues.
+- `POST /review/item/<item_id>` — append a verdict.
+- `GET /review/history?item_id=&reviewer=` — verdict and delivery history.
+- `GET /review/calibration` — agreement by kind and band.
+- `POST /review/verdict/<verdict_id>/retry` — retry a failed delivery.
+
+### OCR reviews and demo
+
+The built-in `store-ocr` owner exposes selected OCR pages flagged
+`needs_review` as `ocr_page` items, one per raw blob page, with thumbnails and
+highlighted low-confidence words. Actions are confirm, edit and reject. An edit
+is applied in the ledger and returned on that exact OCR page as
+`review_correction: {text, verdict_id, reviewer, decided_at}` in
+`doc_extraction_get`. The original text, offsets, FTS index, and extraction
+versions are unchanged. Use `pages` to narrow the response or
+`include_review_corrections: false` for OCR-only output.
+
+Run `python scripts/review_demo.py` in an installed Store environment for
+synthetic data in a temporary Store. It prints its loopback URL.
+
 ## Development
 
 ```bash
