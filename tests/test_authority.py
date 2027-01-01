@@ -71,7 +71,7 @@ async def test_upgrades_and_reopens_legacy_database(tmp_path):
         local = LocalArtifactStore(path)
         assert (await local.metadata("art_old"))["title"] == "Old"
         conn = local._connect()
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
         use = conn.execute("SELECT last_access_at, access_count, retention_class, extra FROM artifacts").fetchone()
         assert tuple(use) == (None, 0, None, "{}")
         for table in ("artifact_holds", "artifact_reservations", "store_events", "artifact_idempotency"):

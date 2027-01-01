@@ -57,8 +57,10 @@ from store.artifacts import (
     operator_import_signature, parse_timestamp, skill_artifact_result,
 )
 from store.composite import CompositeArtifactBackend
+from store.docs.retrieve import DocumentResponseError, budget_error, error_response, retrieve, wire_size
+from store.docs.search import index_version, search
 from store.lifecycle import LifecyclePolicy, parse_policy
-from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT
+from store.local_store import HARD_MAX_CHARS, LocalArtifactStore, MAX_LIST_LIMIT, _AuthorityError
 from store.viewer import ArtifactRef, PreparedTab, display as viewer_display
 
 logger = logging.getLogger(__name__)
@@ -437,13 +439,18 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "artifact_grep",
-                "Bounded regex/substring excerpts from a text "
-                "artifact. Returns the first max_matches hits with "
-                "context_lines of surrounding context, capped by "
-                "max_chars total.",
+                "Bounded raw regex/substring excerpts, or mode=indexed for FTS5 "
+                "section previews (not evidence). Project is a scope, not caller "
+                "authentication; trust the loopback-bound Bus.",
                 {
-                    "id": {"type": "string", "required": True},
-                    "pattern": {"type": "string", "required": True},
+                    "id": {"type": "string", "description": "Raw artifact ID (raw mode)."},
+                    "pattern": {"type": "string", "description": "Regex/substring (raw mode)."},
+                    "mode": {"type": "string", "description": "raw (default) or indexed."},
+                    "query": {"type": "string", "description": "FTS5 match expression (indexed mode)."},
+                    "project": {"type": "string", "description": "Indexed scope; required unless document_id is provided."},
+                    "document_id": {"type": "string"},
+                    "limit": {"type": "integer", "description": "Indexed hit limit (default 10, maximum 100)."},
+                    "budget_chars": {"type": "integer", "description": "Maximum serialized indexed response characters (default 4000)."},
                     "context_lines": {"type": "integer", "default": 10},
                     "max_matches": {"type": "integer", "default": 10},
                     "max_chars": {"type": "integer", "default": 4000},
@@ -452,12 +459,22 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "artifact_excerpt",
-                "Bounded explicit line range from a text artifact "
-                "(1-indexed, inclusive end_line).",
+                "Bounded raw line range, or outline, section and cite modes for "
+                "indexed documents. Citations require a pinned version and a quote "
+                "anchor. Project is a scope, not authentication; trust the loopback-bound Bus.",
                 {
-                    "id": {"type": "string", "required": True},
-                    "start_line": {"type": "integer", "required": True},
-                    "end_line": {"type": "integer", "required": True},
+                    "id": {"type": "string", "description": "Raw artifact ID (raw mode)."},
+                    "start_line": {"type": "integer", "description": "Inclusive, 1-indexed (raw mode)."},
+                    "end_line": {"type": "integer", "description": "Inclusive, 1-indexed (raw mode)."},
+                    "mode": {"type": "string", "description": "raw (default), outline, section or cite."},
+                    "project": {"type": "string", "description": "Scope; inferred from the ID if omitted."},
+                    "document_id": {"type": "string"},
+                    "version_id": {"type": "string"},
+                    "path": {"type": "array", "description": "Exact heading segments {label, level, ordinal}."},
+                    "body_hash": {"type": "string"},
+                    "anchor": {"type": "object", "description": "Versioned quote selector with exact, prefix, suffix and optional byte offset hint."},
+                    "cursor": {"type": "string", "description": "Resume a pinned outline/section page."},
+                    "budget_chars": {"type": "integer", "description": "Maximum serialized indexed response characters (default 4000)."},
                     "max_chars": {"type": "integer", "default": 4000},
                 },
                 since="0.4.0",
@@ -471,7 +488,8 @@ class StoreAgent(BaseAgent):
                 "content, duplicate id). Only works against a "
                 "write-capable backend — the default bus-backed "
                 "backend is read-only and rejects with a clear "
-                "error envelope.",
+                "error envelope. Document publication also returns document_id, "
+                "version_id, created and republished (an existing version became head again).",
                 {
                     "kind": {"type": "string", "required": True},
                     "title": {"type": "string", "required": True},
@@ -497,6 +515,7 @@ class StoreAgent(BaseAgent):
                     "ttl": {"type": "string", "default": ""},
                     "idempotency_key": {"type": "string", "description": "Producer-scoped retry key, up to 128 chars."},
                     "hold": {"type": "object", "description": "Optional {holder, reason, lease_seconds?}, registered atomically with the artifact."},
+                    "document": {"type": "object", "description": "Index Markdown/plain text in a project scope: {project, owner, title, media_type, source_locator?, legacy_id?, legacy_id_kind?}."},
                 },
                 since="0.5.0",
             ),
@@ -722,6 +741,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_grep")
     async def handle_artifact_grep(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("mode", "raw") != "raw":
+            return await self._document_read(args, indexed_search=True)
         artifact_id = _required_id(args)
         if not artifact_id:
             return artifact_error("invalid", "id is required")
@@ -744,6 +765,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_excerpt")
     async def handle_artifact_excerpt(self, args: dict[str, Any]) -> dict[str, Any]:
+        if args.get("mode", "raw") != "raw":
+            return await self._document_read(args, indexed_search=False)
         artifact_id = _required_id(args)
         if not artifact_id:
             return artifact_error("invalid", "id is required")
@@ -756,6 +779,52 @@ class StoreAgent(BaseAgent):
         return skill_artifact_result(await self._backend.excerpt(
             artifact_id, start_line=start, end_line=end, max_chars=max_chars,
         ))
+
+    async def _document_read(self, args: dict[str, Any], *, indexed_search: bool) -> dict[str, Any]:
+        budget = 4000
+        try:
+            budget = min(_int_arg(args, "budget_chars", budget), HARD_MAX_CHARS)
+            if budget < 1:
+                raise budget_error()
+            mode = _required_string(args, "mode")
+            allowed = {"indexed"} if indexed_search else {"outline", "section", "cite"}
+            if mode not in allowed:
+                raise DocumentResponseError("invalid", "unsupported document mode")
+            local = self._local_authority()
+            if local is None:
+                raise DocumentResponseError("unavailable", "indexed documents require local Store")
+            storage = _document_storage()
+            identifiers = {key: _optional_string(args, key) or None for key in ("project", "document_id")}
+            if indexed_search:
+                query = _required_string(args, "query")
+                limit = _int_arg(args, "limit", 10)
+            else:
+                identifiers.update({key: _optional_string(args, key) for key in (
+                    "version_id", "body_hash", "cursor",
+                )})
+
+            def read() -> dict[str, Any]:
+                with local._lock:
+                    conn = local._connect()
+                    try:
+                        if indexed_search:
+                            return search(conn, query, limit=limit, budget=budget, **identifiers)
+                        return retrieve(
+                            conn, mode=mode, budget=budget,
+                            path=args.get("path"), anchor=args.get("anchor"), **identifiers,
+                        )
+                    except (DocumentResponseError, storage.DocumentError) as exc:
+                        raise _AuthorityError(exc.code, str(exc)) from exc
+
+            result = await local._run_authority(read)
+            if "error" in result and wire_size(result) > budget:
+                error = result["error"]
+                return error_response(error["code"], error.get("message", ""), budget)
+            return result
+        except DocumentResponseError as exc:
+            return error_response(exc.code, str(exc), budget)
+        except ValueError as exc:
+            return error_response("invalid", str(exc), budget)
 
     # -- artifact write skill ---------------------------------------------
 
@@ -789,14 +858,19 @@ class StoreAgent(BaseAgent):
         try:
             retry = _optional_string(args, "idempotency_key")
             hold = args.get("hold")
+            document = args.get("document")
             options = {}
-            if retry is not None or hold is not None:
+            media_type = "text/plain"
+            if retry is not None or hold is not None or document is not None:
                 local = self._local_authority()
                 if local is None:
                     return _authority_unavailable()
                 backend = local
                 options["idempotency_key"] = retry
                 options["hold"] = hold
+                if document is not None:
+                    options["on_create"], media_type = _document_create_callback(document, content)
+                    options["idempotency_context"] = document
             else:
                 backend = self._backend
             return skill_artifact_result(await backend.create(
@@ -806,13 +880,15 @@ class StoreAgent(BaseAgent):
                 producer=str(args.get("producer") or ""),
                 session_id=str(args.get("session_id") or ""),
                 trace_id=str(args.get("trace_id") or ""),
-                content_type=str(args.get("content_type") or "text/plain"),
+                content_type=str(args.get("content_type") or media_type),
                 metadata=metadata,
                 source_artifacts=[str(s) for s in sources],
                 artifact_id=artifact_id,
                 ttl=ttl,
                 **options,
             ))
+        except DocumentResponseError as exc:
+            return artifact_error(exc.code, str(exc))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
         except NotImplementedError as exc:
@@ -1439,6 +1515,49 @@ def _required_string(args: dict[str, Any], key: str, *, allow_empty: bool = Fals
 
 def _optional_string(args: dict[str, Any], key: str) -> str | None:
     return None if args.get(key) is None else _required_string(args, key, allow_empty=True)
+
+
+def _document_storage():
+    # Keep raw artifact skills usable with older bus-lib releases and when
+    # Store's document storage module has not been installed.
+    try:
+        import khonliang_bus.docindex
+        from store.docs import storage
+    except ImportError as exc:
+        if getattr(exc, "name", None) not in {
+            "khonliang_bus", "khonliang_bus.docindex", "store.docs", "store.docs.storage",
+        }:
+            raise
+        raise DocumentResponseError("unavailable", "document indexing is not installed") from exc
+    return storage
+
+
+def _document_create_callback(document: Any, content: str):
+    if not isinstance(document, dict):
+        raise ValueError("document must be an object")
+    fields = {key: _required_string(document, key) for key in ("project", "owner", "title", "media_type")}
+    media_type = fields["media_type"]
+    if media_type not in {"text/markdown", "text/plain"}:
+        raise ValueError("document media_type must be text/markdown or text/plain")
+    source_locator = _optional_string(document, "source_locator")
+    legacy_id = _optional_string(document, "legacy_id")
+    id_kind = _optional_string(document, "legacy_id_kind")
+    if legacy_id == "" or id_kind == "" or (id_kind is not None and legacy_id is None):
+        raise ValueError("legacy_id and any legacy_id_kind must be nonempty")
+    legacy = (id_kind, legacy_id) if id_kind is not None else legacy_id
+    storage = _document_storage()
+
+    def publish(conn, result: dict[str, Any]) -> None:
+        try:
+            indexed = storage.ingest_text(
+                conn, **fields, text=content, source_locator=source_locator, legacy=legacy,
+                raw_artifact_id=result["id"], on_version_published=index_version,
+            )
+        except (DocumentResponseError, storage.DocumentError) as exc:
+            raise _AuthorityError(exc.code, str(exc)) from exc
+        result.update({field: indexed[field] for field in ("document_id", "version_id", "created", "republished")})
+
+    return publish, media_type
 
 
 def _authority_unavailable() -> dict[str, Any]:

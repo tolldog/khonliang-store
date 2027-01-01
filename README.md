@@ -42,6 +42,27 @@ Tracked under `fr_store_ef668d56` (composite + migration),
 `fr_store_d22556bb` (viewer). Phase-1 scaffold under
 `fr_store_4ea7d48b` is complete.
 
+## Indexed documents
+
+With the local Store backend and the document codec installed,
+`artifact_create(document={project, owner, title, media_type, ...})` also
+indexes Markdown or plain text. The response includes the raw artifact ID
+and a logical document ID and pinned version ID.
+
+Use `artifact_grep(mode="indexed", query=..., project=...)` for ranked
+section handles and unverified previews. Use `artifact_excerpt` with
+`mode="outline"` for a manifest, `mode="section"` for one body, or
+`mode="cite"` with a pinned `version_id` and quote anchor for verified
+evidence. A `cursor` continues the same version even if its head advances.
+The `budget_chars` cap counts the complete serialized indexed response.
+Raw artifact reads are unchanged.
+
+These skills scope results to one project, explicitly supplied or inferred
+from a document/version ID. The bus does not provide verified caller
+identity. Project scoping prevents accidental cross-project results, not
+access by a malicious caller; the trust boundary is the loopback-bound bus
+(audit FAB-01).
+
 ## Phase status
 
 - **Phase 1 — scaffold** ✅ shipped (PR #1).

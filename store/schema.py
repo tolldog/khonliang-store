@@ -67,7 +67,83 @@ _HOLD_LEASES = (
        )
        BEGIN SELECT RAISE(ABORT, 'artifact is held'); END""",
 )
-_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES)
+_DOCUMENT_STORAGE = (
+    "ALTER TABLE artifact_idempotency ADD COLUMN publication_result_json TEXT",
+    """CREATE TABLE documents (
+        document_id TEXT PRIMARY KEY, project TEXT NOT NULL, owner TEXT NOT NULL,
+        title TEXT, source_locator TEXT, media_type TEXT, head_version_id TEXT,
+        created_at REAL NOT NULL, updated_at REAL NOT NULL
+    )""",
+    """CREATE UNIQUE INDEX idx_documents_source ON documents(project, owner, source_locator)
+       WHERE source_locator IS NOT NULL""",
+    """CREATE TABLE doc_versions (
+        version_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents(document_id),
+        tree_hash TEXT NOT NULL, raw_artifact_id TEXT REFERENCES artifacts(id), raw_sha256 TEXT,
+        extractor TEXT NOT NULL, extractor_version TEXT NOT NULL, source_locator TEXT, created_at REAL NOT NULL
+    )""",
+    """CREATE UNIQUE INDEX idx_doc_versions_binding ON doc_versions (
+        document_id, tree_hash, coalesce(raw_sha256, ''), extractor, extractor_version, coalesce(source_locator, '')
+    )""",
+    """CREATE TABLE doc_version_sources (
+        version_id TEXT NOT NULL REFERENCES doc_versions(version_id),
+        raw_artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+        PRIMARY KEY (version_id, raw_artifact_id)
+    )""",
+    "CREATE INDEX idx_doc_version_sources_raw ON doc_version_sources(raw_artifact_id)",
+    """CREATE TABLE blobs (
+        body_hash TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK (size >= 0), codec TEXT NOT NULL
+    )""",
+    """CREATE TABLE doc_sections (
+        version_id TEXT NOT NULL REFERENCES doc_versions(version_id), ordinal INTEGER NOT NULL,
+        parent_ordinal INTEGER, level INTEGER NOT NULL, heading TEXT, heading_path_json TEXT NOT NULL,
+        sibling_ordinal INTEGER NOT NULL, body_hash TEXT NOT NULL REFERENCES blobs(body_hash),
+        subtree_hash TEXT NOT NULL, body_bytes INTEGER NOT NULL, subtree_bytes INTEGER NOT NULL,
+        PRIMARY KEY (version_id, ordinal)
+    )""",
+    """CREATE TABLE packs (
+        pack_key TEXT PRIMARY KEY, tier TEXT NOT NULL, path_or_uri TEXT NOT NULL,
+        size INTEGER NOT NULL CHECK (size >= 0), footer_offset INTEGER NOT NULL CHECK (footer_offset >= 0),
+        created_at REAL NOT NULL
+    )""",
+    """CREATE TABLE blob_locations (
+        body_hash TEXT NOT NULL REFERENCES blobs(body_hash), tier TEXT NOT NULL,
+        pack_key TEXT NOT NULL REFERENCES packs(pack_key), offset INTEGER NOT NULL CHECK (offset >= 0),
+        length INTEGER NOT NULL CHECK (length >= 0), PRIMARY KEY (body_hash, tier)
+    )""",
+    "CREATE INDEX idx_blob_locations_pack ON blob_locations(pack_key)",
+    """CREATE TABLE legacy_doc_ids (
+        project TEXT NOT NULL, owner TEXT NOT NULL, id_kind TEXT NOT NULL, legacy_id TEXT NOT NULL,
+        document_id TEXT NOT NULL REFERENCES documents(document_id),
+        version_id TEXT NOT NULL REFERENCES doc_versions(version_id),
+        PRIMARY KEY (project, owner, id_kind, legacy_id)
+    )""",
+    """CREATE TABLE doc_version_holds (
+        version_id TEXT NOT NULL REFERENCES doc_versions(version_id),
+        holder TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL,
+        PRIMARY KEY (version_id, holder)
+    )""",
+    """CREATE TRIGGER doc_versions_prevent_referenced_delete
+       BEFORE DELETE ON doc_versions WHEN
+           EXISTS (SELECT 1 FROM documents
+                   WHERE document_id = OLD.document_id AND head_version_id = OLD.version_id)
+           OR EXISTS (SELECT 1 FROM doc_version_holds WHERE version_id = OLD.version_id)
+       BEGIN SELECT RAISE(ABORT, 'document version is held'); END""",
+    """CREATE TRIGGER doc_versions_protect_raw_hold
+       BEFORE DELETE ON artifact_holds WHEN EXISTS (
+           SELECT 1 FROM doc_version_sources JOIN doc_versions USING (version_id)
+           WHERE doc_version_sources.raw_artifact_id = OLD.artifact_id
+           AND OLD.holder = 'store:doc-version:' || version_id
+       )
+       BEGIN SELECT RAISE(ABORT, 'artifact is held by a document version'); END""",
+    """CREATE TRIGGER doc_versions_release_raw_hold
+       AFTER DELETE ON doc_versions
+       BEGIN
+           DELETE FROM artifact_holds WHERE holder = 'store:doc-version:' || OLD.version_id
+               AND artifact_id IN (SELECT raw_artifact_id FROM doc_version_sources WHERE version_id = OLD.version_id);
+           DELETE FROM doc_version_sources WHERE version_id = OLD.version_id;
+       END""",
+)
+_MIGRATIONS = (_LIFECYCLE, _IDEMPOTENCY, _HOLD_LEASES, _DOCUMENT_STORAGE)
 
 
 def migrate(conn: sqlite3.Connection) -> None:

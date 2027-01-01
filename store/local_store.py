@@ -226,6 +226,8 @@ class LocalArtifactStore(ArtifactBackend):
         ttl: Optional[str] = None,
         idempotency_key: str | None = None,
         hold: dict[str, Any] | None = None,
+        on_create: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
+        idempotency_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Insert a new artifact without modifying any existing binding."""
         if not kind or not title:
@@ -233,7 +235,7 @@ class LocalArtifactStore(ArtifactBackend):
         return await self._run_authority(
             self._sync_create, artifact_id, kind, title, content, producer,
             session_id, trace_id, content_type, metadata, source_artifacts, ttl, idempotency_key,
-            hold,
+            hold, on_create, idempotency_context,
         )
 
     async def _run_authority(
@@ -265,6 +267,8 @@ class LocalArtifactStore(ArtifactBackend):
         session_id: str, trace_id: str, content_type: str, metadata: dict[str, Any] | None,
         sources: list[str] | None, ttl: str | None, idempotency_key: str | None,
         hold: dict[str, Any] | None,
+        on_create: Callable[[sqlite3.Connection, dict[str, Any]], None] | None = None,
+        idempotency_context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         hold = self._normalize_hold(hold)
         size, sha = _content_digest(_utf8(content))
@@ -280,9 +284,18 @@ class LocalArtifactStore(ArtifactBackend):
             fields = _metadata_fields(artifact)
             if hold is not None:
                 fields["hold"] = hold
+            if idempotency_context is not None:
+                fields["document"] = idempotency_context
             digest = _request_hash("create", fields)
         with self._write_transaction() as conn:
             if key is not None and (old := _retry_binding(conn, key, digest)) is not None:
+                if on_create is not None:
+                    # Publication's result belongs to this operation, not the
+                    # current document head. Replaying must never run the hook.
+                    saved = old["publication_result_json"]
+                    if saved is None:
+                        raise _AuthorityError("unavailable", "stored publication result is missing")
+                    return json.loads(saved)
                 existing = conn.execute(
                     f"SELECT {_METADATA_COLUMNS} FROM artifacts WHERE id = ?", (old["artifact_id"],),
                 ).fetchone()
@@ -307,6 +320,13 @@ class LocalArtifactStore(ArtifactBackend):
             result = _insert_artifact(conn, artifact)
             if hold is not None:
                 self._put_hold(conn, artifact.id, **hold)
+            if on_create is not None:
+                on_create(conn, result)
+                if key is not None:
+                    conn.execute(
+                        "UPDATE artifact_idempotency SET publication_result_json = ? WHERE key = ?",
+                        (json.dumps(result, separators=(",", ":")), key),
+                    )
             return result
 
     async def import_rows(
@@ -1086,7 +1106,8 @@ def _request_hash(operation: str, fields: Any) -> str:
 
 def _retry_binding(conn, key: str, digest: str) -> sqlite3.Row | None:
     row = conn.execute(
-        "SELECT artifact_id, request_sha256, created_at FROM artifact_idempotency WHERE key = ?", (key,),
+        """SELECT artifact_id, request_sha256, created_at, publication_result_json
+           FROM artifact_idempotency WHERE key = ?""", (key,),
     ).fetchone()
     if row is not None and row["request_sha256"] != digest:
         raise _AuthorityError("conflict", "idempotency key reused for a different request")
@@ -1095,7 +1116,8 @@ def _retry_binding(conn, key: str, digest: str) -> sqlite3.Row | None:
 
 def _remember_request(conn, key, producer, artifact_id, digest, now) -> None:
     conn.execute(
-        "INSERT INTO artifact_idempotency VALUES (?, ?, ?, ?, ?)",
+        """INSERT INTO artifact_idempotency(key, producer, artifact_id, request_sha256, created_at)
+           VALUES (?, ?, ?, ?, ?)""",
         (key, producer, artifact_id, digest, now),
     )
 
