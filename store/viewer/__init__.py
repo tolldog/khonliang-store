@@ -50,6 +50,8 @@ def display(
 
     Returns ``{url, session_id, tab_ids}``. ``url`` opens the new
     session; ``tab_ids`` lets callers issue per-tab DELETE requests.
+    The viewer listens on loopback unless ``host`` explicitly
+    selects another bind address on first use.
 
     Only ``layout='tabs'`` is implemented today. The renderer pipeline
     can already feed a side-by-side layout, but the client-side CSS

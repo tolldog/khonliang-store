@@ -43,3 +43,10 @@ lifecycle:
     dispatcher.caller_estimate_mismatch: {class: transient, ttl_seconds: 604800}
     distillation: {class: cache, max_age_seconds: 2592000}
     researcher_distillation: {class: cache, max_age_seconds: 7776000}
+
+# The artifact viewer listens on 127.0.0.1 by default. For remote
+# browsers, explicitly set a private LAN or VPN interface address.
+# The viewer uses plain HTTP and has no authentication; do not expose
+# it publicly.
+# viewer:
+#   host: 192.168.1.10

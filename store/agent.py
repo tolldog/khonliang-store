@@ -268,6 +268,15 @@ class StoreAgent(BaseAgent):
             bus_url=self.bus_url,
             config=config,
         )
+        viewer_cfg = config.get("viewer") if isinstance(config.get("viewer"), dict) else {}
+        viewer_host = viewer_cfg.get("host")
+        if viewer_host is not None and not isinstance(viewer_host, str):
+            logger.warning(
+                "invalid viewer.host in %s — expected string; using loopback",
+                self.config_path,
+            )
+            viewer_host = None
+        self._viewer_host: Optional[str] = viewer_host
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).
@@ -1254,7 +1263,7 @@ class StoreAgent(BaseAgent):
         try:
             result = await loop.run_in_executor(
                 None,
-                lambda: viewer_display(prepared, layout=layout),
+                lambda: viewer_display(prepared, layout=layout, host=self._viewer_host),
             )
         except Exception as exc:  # noqa: BLE001
             return {"error": f"viewer display failed: {exc}"}

@@ -10,8 +10,8 @@ Lifecycle (per the FR):
   process; subsequent calls return the cached instance.
 * No idle-shutdown / no TTL. The viewer survives until the agent
   process exits.
-* Bind on hostname (not localhost) so a browser on a different
-  machine can reach the URL the skill returns.
+* Listen on IPv4 loopback by default. Other bind addresses require
+  an explicit host.
 
 Tabs carry their pre-fetched payload (``content_type / body /
 metadata``); the server only renders, never fetches. Pre-fetching
@@ -107,8 +107,8 @@ class ViewerServer:
         # separate from the externally-visible host (what we put in
         # the returned URL). Binding on the FQDN can fail with
         # EADDRNOTAVAIL on hosts where the DNS name doesn't resolve
-        # to a locally-configured interface; bind 0.0.0.0 by default
-        # and only use the public_host for URL composition.
+        # to a locally-configured interface; public_host allows a
+        # reachable URL when an operator explicitly binds a wildcard.
         self.host = host
         self.public_host = public_host or host
         # Read the bound port back in case 0 was passed.
@@ -164,25 +164,17 @@ def ensure_server(
     passed on the first call wins, on the assumption that a single
     agent process owns the viewer for its lifetime.
 
-    ``host`` is the bind address. The default (``None``) binds
-    ``0.0.0.0`` so any interface can serve the viewer; the URL the
-    caller gets back uses the externally-resolvable hostname (FQDN
-    when available) so a browser on a different machine can reach
-    it. Tests pass ``host="127.0.0.1"`` to scope the listener to
-    loopback.
+    ``host`` is the bind address. An omitted or blank host binds
+    ``127.0.0.1`` and uses it in the URL. An explicit host is also
+    advertised in the URL, except for ``0.0.0.0`` (all interfaces),
+    which advertises a hostname or IP instead.
     """
     global _SERVER
     with _LOCK:
         if _SERVER is not None:
             return _SERVER
-        if host is None:
-            bind_host = "0.0.0.0"
-            public_host = _resolve_external_host()
-        else:
-            bind_host = host
-            # Caller-supplied host (typically a test using
-            # 127.0.0.1) is also the public host.
-            public_host = host
+        bind_host = (host or "").strip() or "127.0.0.1"
+        public_host = _resolve_external_host() if bind_host == "0.0.0.0" else bind_host
         srv = ViewerServer(
             host=bind_host,
             port=port,
