@@ -177,7 +177,9 @@ async def test_brief_and_remote_dispatcher_refusal(distill, monkeypatch):
     assert await harness.call("artifact_distill", {**args, "profile": "brief"}) == default
     assert await harness.call("artifact_distill", {**args, "profile": None}) == default
     for brief in ({}, {"profile": "brief"}, {"profile": None}):
-        assert await harness.call("artifact_distill", brief) == {"error": "missing required arg for 'artifact_distill': 'id'."}
+        assert await harness.call("artifact_distill", brief) == {
+            "error": {"code": "invalid", "message": "id must be a nonempty string"},
+        }
     assert (await harness.call("artifact_distill", {**args, "profile": "generic"}))["error"]["code"] == "invalid"
     batch = await harness.call("distill_many", {"ids": [aid], "profile": "generic"})
     assert batch["error"]["code"] == "invalid"

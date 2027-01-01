@@ -1264,8 +1264,6 @@ class StoreAgent(BaseAgent):
                 if self._distill_config is None:
                     return artifact_error("invalid", self._distill_config_error)
                 return await local.distill_typed(self._distill_config, args)
-            if "id" not in args:
-                return {"error": "missing required arg for 'artifact_distill': 'id'."}
             aid = _required_string(args, "id")
             if any(args.get(key) is not None for key in ("document_id", "blob_id", "version_id", "page", "pages", "model")):
                 return artifact_error("invalid", "document, blob, page and model selectors require a typed profile")
