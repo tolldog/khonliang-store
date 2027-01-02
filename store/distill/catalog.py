@@ -84,8 +84,11 @@ class Source:
         return any(row[2] for row in self.page_rows)
 
 
-def resolve(conn, selector: Selector) -> Source:
+def resolve(conn, selector: Selector, allow_private=True) -> Source:
+    policy = None if allow_private else Sensitivity(conn)
     if selector.id is not None:
+        if policy is not None and policy.private(artifact_id=selector.id):
+            raise DistillError("not_found", "source artifact not found")
         if selector.pages not in (None, (1,)):
             raise DistillError("not_found", "a text artifact has only page 1")
         row = conn.execute("""SELECT title, sha256, CASE WHEN json_valid(metadata)
@@ -113,7 +116,7 @@ def resolve(conn, selector: Selector) -> Source:
              ON v.document_id = d.document_id AND v.version_id = coalesce(?, d.head_version_id)
            WHERE d.document_id = ?""", (selector.version_id, document),
     ).fetchone()
-    if result is None:
+    if result is None or (policy is not None and policy.private(version_id=result[2])):
         raise DistillError("not_found", "document extraction version not found")
     title, project, version, tree_hash, raw_artifact = result
     wanted = set(selector.pages) if selector.pages is not None else None
@@ -147,7 +150,9 @@ def _page(heading):
     return None
 
 
-def read_pages(conn, source: Source) -> list[Page]:
+def read_pages(conn, source: Source, allow_private=True) -> list[Page]:
+    if not allow_private and Sensitivity(conn).private(artifact_id=source.artifact_id, version_id=source.version_id):
+        raise DistillError("not_found", "distill source not found")
     if source.artifact_id is None:
         return [Page(number, storage.read_body(conn, body).decode("utf-8"), review)
                 for number, body, review in source.page_rows]
@@ -323,9 +328,15 @@ def create_job(conn, args, profile, model, allow_private=True):
     if ids is not None:
         if not isinstance(ids, list) or any(not isinstance(aid, str) or not aid.strip() for aid in ids):
             raise DistillError("invalid", "ids must be a nonempty array of artifact IDs")
+        if not allow_private:
+            policy = Sensitivity(conn)
+            if any(policy.private(artifact_id=aid) or conn.execute(
+                "SELECT 1 FROM artifacts WHERE id = ?", (aid,),
+            ).fetchone() is None for aid in ids):
+                raise DistillError("not_found", "source artifact not found")
         sources = [{"id": aid} for aid in ids]
     elif direct:
-        source = resolve(conn, Selector.from_args(args))
+        source = resolve(conn, Selector.from_args(args), allow_private)
         sources = [{"document_id": source.document_id, "version_id": source.version_id, "page": p}
                    for p in source.pages]
     else:
@@ -334,8 +345,10 @@ def create_job(conn, args, profile, model, allow_private=True):
         raise DistillError("not_found" if query else "invalid", "batch has no source items")
     job_id = f"dj_{uuid4().hex}"
     conn.execute("INSERT INTO distill_jobs VALUES (?, ?, ?, ?)", (job_id, profile, model, time.time()))
-    conn.executemany("INSERT INTO distill_job_items(job_id, item, source_json) VALUES (?, ?, ?)",
-                     ((job_id, index, encode(source)) for index, source in enumerate(sources)))
+    conn.executemany("INSERT INTO distill_job_items(job_id, item, source_json) VALUES (?, ?, ?)", (
+        (job_id, index, encode({**source, "allow_private": allow_private}))
+        for index, source in enumerate(sources)
+    ))
     return {"job_id": job_id, "items": len(sources)}
 
 
@@ -378,8 +391,11 @@ def next_item(conn):
         return {} if wake_at is None else {"retry_in": max(0, wake_at - now)}
     job_id, item, source, profile, model, retry_count = row
     conn.execute("UPDATE distill_job_items SET started_at = ? WHERE job_id = ? AND item = ?", (now, job_id, item))
+    request = json.loads(source)
+    # Jobs queued before the origin gate have no record of the caller's trust.
     return {"job_id": job_id, "item": item, "retry_count": retry_count,
-            "request": {**json.loads(source), "profile": profile, "model": model}}
+            "allow_private": request.pop("allow_private", False),
+            "request": {**request, "profile": profile, "model": model}}
 
 
 def finish_item(conn, item, result):
@@ -407,6 +423,7 @@ def job_status(conn, job_id, allow_private=True):
     ):
         started |= start is not None
         item = {"item": index, **json.loads(source), "status": "running" if start is not None else "pending"}
+        item.pop("allow_private", None)
         hidden = policy is not None and policy.private(artifact_id=aid or item.get("id"),
                                                       document_id=item.get("document_id"),
                                                       version_id=item.get("version_id"))

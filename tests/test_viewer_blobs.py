@@ -3,12 +3,13 @@ from __future__ import annotations
 from io import BytesIO
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPCookieProcessor, Request, build_opener, urlopen
 
 import pytest
 from PIL import Image
 
-from store.viewer import server as viewer_server
+from store.viewer import PreparedTab, display, server as viewer_server
+from store.viewer.state import ArtifactRef
 
 
 @pytest.fixture
@@ -29,7 +30,16 @@ def blobs(tmp_path):
         viewer_server._reset_for_tests()
 
 
-def test_blob_routes_allow_loopback_and_validate_thumbnail_options(blobs, monkeypatch):
+@pytest.fixture
+def browser(blobs):
+    opener = build_opener(HTTPCookieProcessor())
+    entry = display([PreparedTab(ArtifactRef("preview"), "text/plain", b"Preview")])
+    with opener.open(entry["url"], timeout=2) as response:
+        assert response.status == 200
+    return opener
+
+
+def test_blob_routes_allow_loopback_and_validate_thumbnail_options(blobs, browser, monkeypatch):
     private, _, path = blobs
     url = viewer_server.blob_url(private)
     assert url.startswith("http://127.0.0.1:")
@@ -40,24 +50,28 @@ def test_blob_routes_allow_loopback_and_validate_thumbnail_options(blobs, monkey
         sock, (_, port) = get_request()
         return sock, ("::1", port)
 
-    with urlopen(url, timeout=2) as response:
+    for route in (url, url + "/thumb"):
+        with pytest.raises(HTTPError) as rejected:
+            urlopen(route, timeout=2)
+        assert rejected.value.code == 403
+    with browser.open(url, timeout=2) as response:
         assert response.status == 200
         assert response.headers.get_content_type() == "image/png"
         assert response.headers["Cache-Control"] == "no-store"
         assert response.read() == path.read_bytes()
     monkeypatch.setattr(http_server, "get_request", loopback_peer)
-    with urlopen(f"{url}/thumb?page=1&max_px=9999", timeout=2) as response:
+    with browser.open(f"{url}/thumb?page=1&max_px=9999", timeout=2) as response:
         assert response.status == 200
         assert response.headers.get_content_type() == "image/jpeg"
         with Image.open(BytesIO(response.read())) as thumb:
             assert thumb.size == (1024, 512)
     for query in ("page=2", "page=0", "page=", "max_px=-1"):
         with pytest.raises(HTTPError) as exc:
-            urlopen(f"{url}/thumb?{query}", timeout=2)
+            browser.open(f"{url}/thumb?{query}", timeout=2)
         assert exc.value.code == 400
 
 
-def test_blob_url_decodes_id_and_corrupt_pdf_thumbnail_returns_400(blobs, tmp_path):
+def test_blob_url_decodes_id_and_corrupt_pdf_thumbnail_returns_400(blobs, browser, tmp_path):
     blob_id = "broken PDF/%"
     path = tmp_path / "broken.pdf"
     data = b"%PDF-1.7\nnot a PDF document"
@@ -65,26 +79,26 @@ def test_blob_url_decodes_id_and_corrupt_pdf_thumbnail_returns_400(blobs, tmp_pa
     viewer_server.set_blob_provider({blob_id: (path, "application/pdf", "public")}.get)
     url = viewer_server.blob_url(blob_id)
 
-    with urlopen(url, timeout=2) as response:
+    with browser.open(url, timeout=2) as response:
         assert response.headers.get_content_type() == "application/pdf"
         assert response.read() == data
     with pytest.raises(HTTPError) as exc:
-        urlopen(f"{url}/thumb", timeout=2)
+        browser.open(f"{url}/thumb", timeout=2)
     assert exc.value.code == 400
 
 
-def test_blob_url_keeps_loopback_with_a_display_bound_to_lan(blobs, monkeypatch):
+def test_blob_url_keeps_loopback_with_a_display_bound_to_lan(blobs, browser, monkeypatch):
     private, _, path = blobs
     lan_viewer = SimpleNamespace(_server=SimpleNamespace(server_address=("192.0.2.1", 1234)))
     monkeypatch.setattr(viewer_server, "ensure_server", lambda: lan_viewer)
     url = viewer_server.blob_url(private)
     assert url.startswith("http://127.0.0.1:")
-    with urlopen(url, timeout=2) as response:
+    with browser.open(url, timeout=2) as response:
         assert response.status == 200
         assert response.read() == path.read_bytes()
 
 
-def test_blob_routes_use_socket_peer_and_hide_private_bytes(blobs, monkeypatch):
+def test_blob_routes_use_socket_peer_and_hide_private_bytes(blobs, browser, monkeypatch):
     private, public, path = blobs
     private_url = viewer_server.blob_url(private)
     public_url = viewer_server.blob_url(public)
@@ -101,12 +115,12 @@ def test_blob_routes_use_socket_peer_and_hide_private_bytes(blobs, monkeypatch):
         for url, status in [(private_url, 403), (unknown_url, 404)]:
             request = Request(url + suffix, headers={"X-Forwarded-For": "127.0.0.1"})
             with pytest.raises(HTTPError) as exc:
-                urlopen(request, timeout=2)
+                browser.open(request, timeout=2)
             assert exc.value.code == status
-    with urlopen(public_url, timeout=2) as response:
+    with browser.open(public_url, timeout=2) as response:
         assert response.status == 200
         assert response.read() == path.read_bytes()
-    with urlopen(f"{public_url}/thumb", timeout=2) as response:
+    with browser.open(f"{public_url}/thumb", timeout=2) as response:
         assert response.status == 200
         with Image.open(BytesIO(response.read())) as thumb:
             assert thumb.size == (512, 256)
@@ -116,6 +130,6 @@ def test_blob_routes_use_socket_peer_and_hide_private_bytes(blobs, monkeypatch):
         return sock, ("127.12.34.56", port)
 
     monkeypatch.setattr(http_server, "get_request", local_alias)
-    with urlopen(private_url, timeout=2) as response:
+    with browser.open(private_url, timeout=2) as response:
         assert response.status == 200
         assert response.read() == path.read_bytes()

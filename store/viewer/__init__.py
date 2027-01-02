@@ -79,7 +79,7 @@ def display(
         )
         tab_ids.append(tab.tab_id)
 
-    url = f"{server.base_url}/view/{session.session_id}"
+    url = server.access_url(f"/view/{session.session_id}")
     return {
         "url": url,
         "session_id": session.session_id,

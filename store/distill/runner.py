@@ -54,14 +54,14 @@ def _extract(config, model, queue, pages, purpose, profile):
     return verify(raw, pages, profile)
 
 
-def run(local: "LocalArtifactStore", config, args, queue):
+def run(local: "LocalArtifactStore", config, args, queue, allow_private):
     profiles, requested, model = settings(config, args)
     purpose = catalog.text_arg(args, "purpose", empty=True) or ""
     cache = args.get("cache", True)
     if type(cache) is not bool:
         raise client.DistillError("invalid", "cache must be a boolean")
     selector = catalog.Selector.from_args(args)
-    source = local._distill_read(catalog.resolve, selector)
+    source = local._distill_read(catalog.resolve, selector, allow_private)
     source_identity = (source.document_id is not None, source.source_key, source.pages, purpose)
     pages, classification = None, None
     if requested == "auto":
@@ -70,7 +70,7 @@ def run(local: "LocalArtifactStore", config, args, queue):
         if cache:
             classification = local._distill_read(catalog.classification, class_key)
         if classification is None:
-            pages = local._distill_read(catalog.read_pages, source)
+            pages = local._distill_read(catalog.read_pages, source, allow_private)
             classification = classify(pages, profiles, config, classifier_model, queue, purpose=purpose)
             local._distill_write(catalog.save_classification, class_key, classification, not cache)
     profile = profiles[classification["profile"] if classification is not None else requested]
@@ -80,7 +80,7 @@ def run(local: "LocalArtifactStore", config, args, queue):
         if entry is not None:
             return local._reuse_typed_distill(entry, source, key, classification)
     if pages is None:
-        pages = local._distill_read(catalog.read_pages, source)
+        pages = local._distill_read(catalog.read_pages, source, allow_private)
     record, dropped = _extract(config, model, queue, pages, purpose, profile)
     result = {"profile": profile.name, "profile_version": profile.version, "model": model,
               "record": record, "digest": digest(record), "needs_review": source.needs_review,

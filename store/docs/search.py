@@ -12,7 +12,7 @@ from typing import Any
 from store.docs.fuzzy import FuzzyQuery
 from store.docs.retrieve import DocumentResponseError, budget_error, handle, project_scope, wire_size
 from store.schema import artifact_source_blob_sql
-from store.sensitivity import private_source_sql, private_view
+from store.sensitivity import private_source_sql
 
 
 _SCHEMA = """
@@ -222,11 +222,10 @@ def search_blobs(
     metadata_json = json.dumps(metadata or {}, sort_keys=True, separators=(",", ":"), allow_nan=False)
     if len(metadata_json) > 32768:
         raise DocumentResponseError("invalid", "metadata filter is too large")
-    omit_private = not allow_private and (query is not None or bool(metadata))
     scope_parts = [query, project, kind, sensitivity, mime, metadata_json]
     if plan:
         scope_parts.append(True)
-    if omit_private:
+    if not allow_private:
         scope_parts.append("public-only")
     scope = json.dumps(scope_parts)
     prefix = "blobs:" + hashlib.sha256(scope.encode()).hexdigest()[:24] + ":"
@@ -242,7 +241,7 @@ def search_blobs(
     joins = """blob_registrations r JOIN documents rd USING(document_id) JOIN blobs b USING(body_hash)"""
 
     clauses, args = [], []
-    if omit_private:
+    if not allow_private:
         clauses.append("b.sensitivity = 'public'")
     for column, value in (("rd.project", project), ("r.kind", kind), ("b.sensitivity", sensitivity), ("rd.media_type", mime)):
         if value is not None:
@@ -257,12 +256,12 @@ def search_blobs(
         args.append(json.dumps(metadata, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
 
     order = "rd.document_id"
-    columns = "b.body_hash, rd.document_id, rd.title, r.kind, b.sensitivity"
+    columns = "b.body_hash, rd.document_id, rd.title, r.kind"
     if query is not None:
         if conn.execute("SELECT 1 FROM sqlite_schema WHERE name = 'doc_fts'").fetchone() is None:
             return {"hits": [], "truncated": False}
         source = artifact_source_blob_sql("a.metadata")
-        columns = """b.body_hash, d.document_id, d.title, r.kind, b.sensitivity, v.version_id, s.heading, a.kind AS derived_kind,
+        columns = """b.body_hash, d.document_id, d.title, r.kind, v.version_id, s.heading, a.kind AS derived_kind,
                      CASE WHEN json_valid(a.metadata) THEN
                          CASE WHEN json_type(a.metadata, '$.page') = 'integer' THEN json_extract(a.metadata, '$.page') END
                      END AS derived_page"""
@@ -282,7 +281,7 @@ def search_blobs(
                                      AND (a.id IS NOT NULL OR r.document_id = d.document_id)
             JOIN documents rd ON rd.document_id = r.document_id"""
         clauses.extend(("sr.active = 1", "doc_fts MATCH ?", "(a.id IS NOT NULL OR v.raw_sha256 = b.body_hash)"))
-        if omit_private:
+        if not allow_private:
             private = private_source_sql("'artifact'", "a.id")
             clauses.append(f"(a.id IS NULL OR NOT {private})")
         args.append(plan.match if plan else query)
@@ -292,7 +291,7 @@ def search_blobs(
     truncated = False
     rows = _query_rows(conn, columns, joins, where, args, order, limit + 1, offset,
                        snippet=query is not None, plan=plan, blob_hits=query is not None)
-    for (digest, doc, title, blob_kind, effective, *match), description in rows:
+    for (digest, doc, title, blob_kind, *match), description in rows:
         if len(hits) == limit:
             truncated = True
             break
@@ -315,8 +314,6 @@ def search_blobs(
                 hit["registrations"] = counts[digest]
             if snippet:
                 hit["snippet"] = snippet
-        if not allow_private and effective == "private":
-            hit = private_view(hit, keep=("blob_id", "document_id", "kind"), hide=("title",))
         hits.append(hit)
     result = {"hits": hits, "truncated": truncated}
     if result["truncated"]:

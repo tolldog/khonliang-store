@@ -8,9 +8,9 @@ on teardown.
 
 from __future__ import annotations
 
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
+import httpx
 import pytest
 
 from store.viewer import PreparedTab, display
@@ -41,14 +41,17 @@ def test_get_session_renders_tab():
             ),
         ],
     )
-    with urlopen(result["url"], timeout=2) as resp:
-        # Capture status + body + headers inside the with-block;
-        # using a closed urllib response object afterward is
-        # implementation-defined across Python versions.
-        status = resp.status
-        body = resp.read().decode("utf-8")
-        csp = resp.headers.get("Content-Security-Policy") or ""
-    assert status == 200
+    plain = result["url"].partition("?")[0]
+    with httpx.Client(follow_redirects=True) as browser:
+        assert browser.get(plain).status_code == 403
+        assert browser.get(plain + "?access=wrong").status_code == 403
+        response = browser.get(result["url"])
+        assert str(response.url) == plain
+        assert response.headers["Referrer-Policy"] == "no-referrer"
+        assert browser.get(plain, headers={"Host": "untrusted.invalid"}).status_code == 403
+    assert response.status_code == 200
+    body = response.text
+    csp = response.headers["Content-Security-Policy"]
     assert 'data-markdown' in body
     assert "# Hello" in body
     # Tab label uses the view_hint.
@@ -62,9 +65,10 @@ def test_get_session_renders_tab():
 
 def test_unknown_session_returns_404():
     server = _start_localhost_viewer()
-    with pytest.raises(HTTPError) as ei:
-        urlopen(f"{server.base_url}/view/does-not-exist", timeout=2)
-    assert ei.value.code == 404
+    path = "/view/does-not-exist"
+    with httpx.Client(follow_redirects=True) as browser:
+        assert browser.get(server.base_url + path).status_code == 403
+        assert browser.get(server.access_url(path)).status_code == 404
 
 
 @pytest.mark.parametrize("host", [None, "", "   "])
@@ -96,9 +100,10 @@ def test_delete_tab_drops_only_that_tab():
     server = viewer_server._SERVER
     assert server is not None
     drop_url = f"{server.base_url}/view/{result['session_id']}/tab/{result['tab_ids'][0]}"
-    req = Request(drop_url, method="DELETE")
-    with urlopen(req, timeout=2) as resp:
-        assert resp.status == 204
+    with httpx.Client(follow_redirects=True) as browser:
+        assert browser.delete(drop_url).status_code == 403
+        assert browser.get(result["url"]).status_code == 200
+        assert browser.delete(drop_url).status_code == 204
     snap = server.registry.session_snapshot(result["session_id"])
     assert snap is not None
     _, tabs = snap
@@ -120,10 +125,9 @@ def test_delete_session_drops_session():
     )
     server = viewer_server._SERVER
     assert server is not None
-    req = Request(
-        f"{server.base_url}/view/{result['session_id']}",
-        method="DELETE",
-    )
-    with urlopen(req, timeout=2) as resp:
-        assert resp.status == 204
+    with httpx.Client(follow_redirects=True) as browser:
+        url = f"{server.base_url}/view/{result['session_id']}"
+        assert browser.delete(url).status_code == 403
+        assert browser.get(result["url"]).status_code == 200
+        assert browser.delete(url).status_code == 204
     assert server.registry.session_snapshot(result["session_id"]) is None

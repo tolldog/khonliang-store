@@ -9,14 +9,15 @@ happy path with a stubbed backend.
 from __future__ import annotations
 
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 import pytest
-from khonliang_bus.testing import AgentTestHarness
 
 from store.agent import StoreAgent, _parse_artifact_refs, _parse_metadata_filter
 from store.artifacts import ArtifactBackend, ListResult, parse_timestamp
 from store.viewer import ArtifactRef
 from store.viewer import server as viewer_server
+from tests.test_blob_core import StoreHarness
 
 
 class FakeBackend(ArtifactBackend):
@@ -74,7 +75,7 @@ class FakeBackend(ArtifactBackend):
 
 @pytest.fixture
 def harness():
-    return AgentTestHarness(StoreAgent)
+    return StoreHarness(StoreAgent)
 
 
 @pytest.fixture
@@ -191,7 +192,7 @@ async def test_display_handler_returns_url_session_and_tab_ids(harness, backend)
     assert "error" not in result
     assert result["session_id"]
     assert result["url"].startswith("http://127.0.0.1:")
-    assert result["url"].endswith(f"/view/{result['session_id']}")
+    assert urlsplit(result["url"]).path == f"/view/{result['session_id']}"
     assert len(result["tab_ids"]) == 1
     # Display routes through the backend in-process — no bus
     # round-trip — and asks for a viewer-sized window (well above
@@ -221,7 +222,7 @@ async def test_display_handler_honors_configured_viewer_host(
 ):
     config = tmp_path / "config.yaml"
     config.write_text(f"viewer:\n  host: {configured}\n")
-    harness = AgentTestHarness(StoreAgent, config_path=str(config))
+    harness = StoreHarness(StoreAgent, config_path=str(config))
     previous = harness.agent.set_backend(FakeBackend({"text": "artifact"}))
     http_server = viewer_server.ThreadingHTTPServer
     binds = []
@@ -589,7 +590,7 @@ async def test_artifact_grep_threads_caps(harness, backend):
     await harness.call("artifact_grep", {
         "id": "art_a", "pattern": "needle",
         "context_lines": 3, "max_matches": 5, "max_chars": 1000,
-    })
+    }, origin=None)
     assert backend.calls == [
         ("metadata", {"id": "art_a"}),
         ("grep", {"id": "art_a", "pattern": "needle", "context_lines": 3, "max_matches": 5, "max_chars": 1000}),

@@ -575,21 +575,23 @@ class LocalArtifactStore(ArtifactBackend):
     async def distill(
         self, artifact_id: str, *, mode: str = "brief", purpose: str = "",
         max_chars: int = 4000, cache: bool = True, cache_ttl_seconds: int | None = None,
+        allow_private: bool = True,
     ) -> dict[str, Any]:
         return await self._run_authority(
-            self._sync_distill, [artifact_id], mode, purpose, max_chars, cache, cache_ttl_seconds, False,
+            self._sync_distill, [artifact_id], mode, purpose, max_chars, cache, cache_ttl_seconds, False, allow_private,
         )
 
     async def distill_many(
         self, ids: list[str], *, mode: str = "brief", purpose: str = "",
         max_chars: int = 8000, cache: bool | None = None, cache_ttl_seconds: int | None = None,
+        allow_private: bool = True,
     ) -> dict[str, Any]:
         return await self._run_authority(
             self._sync_distill, ids, mode, purpose, max_chars,
-            cache_ttl_seconds is not None if cache is None else cache, cache_ttl_seconds, True,
+            cache_ttl_seconds is not None if cache is None else cache, cache_ttl_seconds, True, allow_private,
         )
 
-    def _sync_distill(self, ids, mode, purpose, max_chars, cache, cache_ttl_seconds, many):
+    def _sync_distill(self, ids, mode, purpose, max_chars, cache, cache_ttl_seconds, many, allow_private):
         if not ids:
             raise ValueError("ids is required")
         if cache_ttl_seconds is not None and (
@@ -600,6 +602,11 @@ class LocalArtifactStore(ArtifactBackend):
         ref = {"source_artifacts": ids} if many else {"source_artifact": ids[0]}
         sources_json = json.dumps(ids)
         with self._write_transaction() as conn:
+            if not allow_private:
+                policy = Sensitivity(conn)
+                for aid in ids:
+                    if policy.private(artifact_id=aid):
+                        raise _AuthorityError("not_found", f"artifact not found: {aid}")
             if cache:
                 for aid in ids:
                     if not _artifact_exists(conn, aid):
@@ -648,8 +655,9 @@ class LocalArtifactStore(ArtifactBackend):
 
     # -- Typed distill authority ------------------------------------------
 
-    async def distill_typed(self, config: DistillConfig, args: dict[str, Any], *, queue="default") -> dict[str, Any]:
-        return await self._run_authority(distill_runner.run, self, config, args, queue)
+    async def distill_typed(self, config: DistillConfig, args: dict[str, Any], *, queue="default",
+                            allow_private: bool = True) -> dict[str, Any]:
+        return await self._run_authority(distill_runner.run, self, config, args, queue, allow_private)
 
     async def distill_search(self, args: dict[str, Any], *, allow_private: bool = True) -> dict[str, Any]:
         return await self._run_authority(self._distill_read, distill_catalog.search, args, allow_private)

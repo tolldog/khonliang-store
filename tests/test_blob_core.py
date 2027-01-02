@@ -9,10 +9,9 @@ import time
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
 
+import httpx
 import pymupdf
 import pytest
 import pytest_asyncio
@@ -82,7 +81,7 @@ async def test_same_pdf_keeps_one_pack_and_distinct_registrations(blob_agent):
         ]
     meta = await harness.call("blob_metadata", {"blob_id": one["blob_id"]})
     assert meta["mime"] == "application/pdf" and meta["page_count"] == 1
-    assert meta["sensitivity"] == "private" and meta["page_hashes_count"] == 1
+    assert meta["sensitivity"] == "public" and meta["page_hashes_count"] == 1
     assert {row["document_id"] for row in meta["registrations"]} == {one["document_id"], two["document_id"]}
 
     page = await harness.call("blob_search", {"project": "archive", "limit": 1})
@@ -90,7 +89,7 @@ async def test_same_pdf_keeps_one_pack_and_distinct_registrations(blob_agent):
     tail = await harness.call("blob_search", {"project": "archive", "limit": 1, "cursor": page["next_cursor"]})
     assert not tail["truncated"]
     assert {result["hits"][0]["document_id"] for result in (page, tail)} == {one["document_id"], two["document_id"]}
-    subset = await harness.call("blob_search", {"metadata": {"notes": ["é", True]}, "sensitivity": "private"})
+    subset = await harness.call("blob_search", {"metadata": {"notes": ["é", True]}, "sensitivity": "public"})
     assert [row["document_id"] for row in subset["hits"]] == [one["document_id"]]
 
     located = await harness.call("blob_locate", {"blob_id": one["blob_id"]})
@@ -245,20 +244,20 @@ async def test_private_viewer_request_rejects_before_cache_and_storage_errors_ar
         sock, (_, port) = get_request()
         return sock, ("192.0.2.10", port)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(http_server, "get_request", remote_peer)
-        for route in (url, url + "/thumb"):
-            with pytest.raises(HTTPError) as blocked:
-                urlopen(route, timeout=2)
-            assert blocked.value.code == 403
-    assert not (db.parent / "blob_cache").exists()
+    artifact = await harness.call("artifact_create", {"title": "Viewer", "kind": "note", "content": "Preview"})
+    view = await harness.call("display", {"artifacts": [artifact["id"]]})
+    async with httpx.AsyncClient(follow_redirects=True) as browser:
+        assert (await browser.get(view["url"])).status_code == 200
+        with monkeypatch.context() as patch:
+            patch.setattr(http_server, "get_request", remote_peer)
+            for route in (url, url + "/thumb"):
+                assert (await browser.get(route)).status_code == 403
+        assert not (db.parent / "blob_cache").exists()
 
-    with closing(sqlite3.connect(db)) as conn:
-        pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
-    Path(pack).unlink()
-    with pytest.raises(HTTPError) as unavailable:
-        urlopen(url, timeout=2)
-    assert unavailable.value.code == 503
+        with closing(sqlite3.connect(db)) as conn:
+            pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
+        Path(pack).unlink()
+        assert (await browser.get(url)).status_code == 503
 
 
 async def test_catalog_failure_removes_prepared_pack(blob_agent, monkeypatch):

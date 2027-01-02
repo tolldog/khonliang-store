@@ -26,11 +26,12 @@ import secrets
 import socket
 import threading
 from collections.abc import Callable
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from shutil import copyfileobj
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
@@ -45,6 +46,10 @@ if TYPE_CHECKING:
     from store.viewer.review_site import ReviewSite
 
 logger = logging.getLogger(__name__)
+
+_ACCESS_TOKEN = secrets.token_urlsafe(32)
+_ACCESS_TOKEN_BYTES = _ACCESS_TOKEN.encode()
+_ACCESS_COOKIE = "store_viewer_access"
 
 
 # Default Content-Security-Policy for non-page responses (healthz,
@@ -132,6 +137,10 @@ class ViewerServer:
     @property
     def base_url(self) -> str:
         return f"http://{self.public_host}:{self.port}"
+
+    def access_url(self, path: str) -> str:
+        """Return a browser entry URL for a trusted display or review caller."""
+        return f"{self.base_url}{path}?access={_ACCESS_TOKEN}"
 
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
@@ -335,10 +344,39 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
     registry = server.registry
 
     class _Handler(BaseHTTPRequestHandler):
-        # Quieter default logging — write through our logger, not
-        # straight to stderr.
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
-            logger.debug("viewer http: " + fmt, *args)
+        def log_message(self, fmt: str, *args: object) -> None:
+            # http.server includes the raw request line, which may carry access.
+            pass
+
+        def _allow_access(self, parsed, *, bootstrap=False) -> bool:
+            hosts = {server.host, server.public_host}
+            if server.host == "0.0.0.0":
+                hosts.add("127.0.0.1")
+            if self.headers.get("Host") not in {f"{host}:{server.port}" for host in hosts}:
+                self._send(403, "text/plain; charset=utf-8", b"forbidden")
+                return False
+            if bootstrap:
+                try:
+                    values = parse_qs(parsed.query, max_num_fields=20).get("access")
+                except ValueError:
+                    values = None
+                if values and len(values) == 1 and secrets.compare_digest(values[0].encode(), _ACCESS_TOKEN_BYTES):
+                    # Remove the credential before rendering content, following links, or fetching images.
+                    self._send(303, "text/plain; charset=utf-8", b"", headers={
+                        "Location": parsed.path,
+                        "Set-Cookie": f"{_ACCESS_COOKIE}={_ACCESS_TOKEN}; Path=/; HttpOnly; SameSite=Strict",
+                    })
+                    return False
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+            except CookieError:
+                cookies.clear()
+            cookie = cookies.get(_ACCESS_COOKIE)
+            if cookie is not None and secrets.compare_digest(cookie.value.encode(), _ACCESS_TOKEN_BYTES):
+                return True
+            self._send(403, "text/plain; charset=utf-8", b"forbidden")
+            return False
 
         def _allow_review_host(self) -> bool:
             if server.review is None:
@@ -356,14 +394,20 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 return
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
-            if server.review is not None and parts[:1] == ["review"]:
+            if parts == ["healthz"]:
+                self._send(200, "text/plain; charset=utf-8", b"ok")
+                return
+            review = server.review is not None and parts[:1] == ["review"]
+            view = len(parts) == 2 and parts[0] == "view"
+            bootstrap = ((review and parsed.path == "/review")
+                         or (view and parsed.path == f"/view/{parts[1]}"))
+            if not self._allow_access(parsed, bootstrap=bootstrap):
+                return
+            if review:
                 server.review.get(self, parts, parsed.query)
                 return
-            if len(parts) == 2 and parts[0] == "view":
+            if view:
                 self._serve_session(parts[1])
-                return
-            if len(parts) == 1 and parts[0] == "healthz":
-                self._send(200, "text/plain; charset=utf-8", b"ok")
                 return
             if len(parts) == 2 and parts[0] == "blob":
                 self._serve_blob(unquote(parts[1]))
@@ -374,9 +418,9 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._allow_review_host():
-                return
             parsed = urlparse(self.path)
+            if not self._allow_review_host() or not self._allow_access(parsed):
+                return
             parts = [p for p in parsed.path.split("/") if p]
             if server.review is not None and parts[:1] == ["review"]:
                 server.review.post(self, parts, parsed.query)
@@ -384,9 +428,9 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         def do_DELETE(self) -> None:  # noqa: N802
-            if not self._allow_review_host():
-                return
             parsed = urlparse(self.path)
+            if not self._allow_review_host() or not self._allow_access(parsed):
+                return
             parts = [p for p in parsed.path.split("/") if p]
             # DELETE /view/<session>/tab/<tab_id>
             if (
@@ -518,8 +562,7 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Security-Policy", csp or _CSP_HEADER)
             self.send_header("X-Content-Type-Options", "nosniff")
-            # session_id is the only guard on the URL — Referer
-            # would leak it on every external link click.
+            # Do not send viewer URLs to external sites in Referer headers.
             default_headers = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
             # Sessions are documented as ephemeral; ensure the
             # browser doesn't keep a copy after the user closes

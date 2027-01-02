@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import sqlite3
@@ -86,11 +87,11 @@ async def test_private_blob_artifact_and_extraction_reads(blob_agent, origin):
     assert looked_up["registrations"][0]["source"] == ({"citation": SECRET} if trusted else None)
     assert looked_up["registrations"][0]["title"] == (TITLE if trusted else None)
 
-    hits = (await harness.call("blob_search", origin=origin))["hits"]
-    assert hits
-    if not trusted:
-        assert all(hit["redacted"] == "private" and hit["title"] is None for hit in hits)
-        assert_hidden(hits)
+    listing = await harness.call("blob_search", origin=origin)
+    if trusted:
+        assert {hit["document_id"] for hit in listing["hits"]} == {blob["document_id"], public_sibling["document_id"]}
+    else:
+        assert listing == {"hits": [], "truncated": False}
     for skill, args, collection in [
         ("blob_search", {"query": "Hazel", "fuzzy": True, "project": "library"}, "hits"),
         ("blob_search", {"metadata": {"facet": SECRET}}, "hits"),
@@ -139,7 +140,8 @@ async def test_sensitivity_changes_are_attributed_append_only_and_live(blob_agen
     assert (await harness.call("blob_set_sensitivity", {**args, "project": "missing"}))["error"]["code"] == "not_found"
     assert (await harness.call("blob_set_sensitivity", {**args, "project": "library"}))["sensitivity"] == "public"
     location = await harness.call("blob_locate", {"blob_id": blob_id}, origin=None)
-    assert location["path"] and location["sensitivity"] == "public"
+    assert location["sensitivity"] == "public"
+    assert location["path"] is None and "url" not in location
     assert (await harness.call("blob_metadata", {"blob_id": blob_id}, origin="mcp"))["registrations"][0]["title"] == TITLE
     assert (await harness.call("blob_thumbnail", {"blob_id": blob_id}, origin=None))["content_b64"]
     assert (await harness.call("artifact_get", {"id": art["id"]}, origin=None))["text"] == SECRET
@@ -182,7 +184,7 @@ async def test_display_rechecks_private_policy_for_non_loopback_peers(blob_agent
     })
     toggle = {"blob_id": blob_id, "sensitivity": "public", "reason": "release"}
     await harness.call("blob_set_sensitivity", toggle)
-    view = await harness.call("display", {"artifacts": [{"id": art["id"]}]}, origin=None)
+    view = await harness.call("display", {"artifacts": [{"id": art["id"]}]})
     http_server = viewer_server.ensure_server()._server
     get_request = http_server.get_request
 
@@ -190,7 +192,7 @@ async def test_display_rechecks_private_policy_for_non_loopback_peers(blob_agent
         sock, (_, port) = get_request()
         return sock, ("192.0.2.10", port)
 
-    async with httpx.AsyncClient() as browser:
+    async with httpx.AsyncClient(follow_redirects=True) as browser:
         with monkeypatch.context() as patch:
             patch.setattr(http_server, "get_request", remote_peer)
             assert SECRET in (await browser.get(view["url"])).text
@@ -235,7 +237,7 @@ async def test_composite_bus_only_private_metadata_blocks_remote_view_and_grep(b
             filtered = await harness.call("artifact_list", {"limit": 1, "metadata": {"facet": SECRET}}, origin=None)
             assert [item["id"] for item in filtered["artifacts"]] == [public["id"]]
 
-            view = await harness.call("display", {"artifacts": [{"id": private["id"]}]}, origin=None)
+            view = await harness.call("display", {"artifacts": [{"id": private["id"]}]})
             http_server = viewer_server.ensure_server()._server
             get_request = http_server.get_request
 
@@ -243,7 +245,7 @@ async def test_composite_bus_only_private_metadata_blocks_remote_view_and_grep(b
                 sock, (_, port) = get_request()
                 return sock, ("192.0.2.10", port)
 
-            async with httpx.AsyncClient() as browser:
+            async with httpx.AsyncClient(follow_redirects=True) as browser:
                 with monkeypatch.context() as patch:
                     patch.setattr(http_server, "get_request", remote_peer)
                     denied = await browser.get(view["url"])
@@ -265,7 +267,7 @@ async def test_filtered_search_limits_apply_to_public_matches(blob_agent):
             "document_id": blob["document_id"], "extractor": "ocr", "extractor_version": "1", "model": "local",
             "pages": [{"page_no": 1, "text": SECRET, "needs_review": False}],
         })
-    for filters in ({"query": "Hazel"}, {"query": "Hazel", "fuzzy": True}, {"metadata": {"facet": SECRET}}):
+    for filters in ({}, {"query": "Hazel"}, {"query": "Hazel", "fuzzy": True}, {"metadata": {"facet": SECRET}}):
         result = await harness.call("blob_search", {**filters, "limit": 1}, origin="mcp")
         assert [hit["blob_id"] for hit in result["hits"]] == [public_blob["blob_id"]]
         assert not result["truncated"] and "next_cursor" not in result
@@ -313,13 +315,13 @@ async def test_private_distill_results_follow_source_policy(distill, monkeypatch
     for origin in ("agent", "mcp", None):
         result = await harness.call("artifact_distill", selector, origin=origin)
         status = await harness.call("distill_status", job, origin=origin)
-        assert result["artifact_id"] == status["items"][0]["artifact_id"] == aid
+        assert status["items"][0]["artifact_id"] == aid
         if origin == "agent":
-            assert SECRET in result["digest"]
+            assert result["artifact_id"] == aid and SECRET in result["digest"]
             assert "redacted" not in status["items"][0]
         else:
-            assert result["record"] is None and result["digest"] is None
-            assert result["redacted"] == status["items"][0]["redacted"] == "private"
+            assert result["error"]["code"] == "not_found"
+            assert status["items"][0]["redacted"] == "private"
             assert_hidden([result, status])
         for filters in (
             {"query": "Hazel"}, {"field": "grantees.name"}, {"value": "Hazel"},
@@ -378,14 +380,162 @@ async def test_review_queue_and_verdicts_redact_inherited_and_default_private_it
             assert verdict["edited_fields"] == (None if hidden else {"name": SECRET})
             assert verdict["previous"]["fields"] == (None if hidden else {"name": "A. Stone", "year": 1893})
             assert verdict["note"] == (None if hidden else TITLE)
-    stale = await harness.call("review_publish", {"items": [{**items[0], "expected_version": 1}]}, origin="mcp")
-    assert stale["current"]["fields"] is None and stale["error"]["code"] == "stale"
+    denied = await harness.call("review_publish", {"items": [{**items[0], "expected_version": 1}]}, origin="mcp")
+    assert denied["error"]["code"] == "forbidden" and "current" not in denied
     changed = await harness.call("review_publish", {"items": [{**items[0], "sensitivity": "public"}]})
     assert changed["items"][0]["version"] == 3
     past = await harness.call("review_history", {"item_id": "default"}, origin="mcp")
     assert past["verdicts"][0]["edited_fields"] is None
     harness.agent._reviewer = "Fixture Reviewer"
-    review = await harness.call("review_open", {}, origin="mcp")
+    denied = await harness.call("review_open", {}, origin="mcp")
+    assert denied["error"]["code"] == "forbidden" and "url" not in denied
+    assert harness.agent._review_server is None
+    review = await harness.call("review_open", {}, origin="operator")
+    base = review["url"].partition("?")[0]
     async with httpx.AsyncClient() as browser:
-        page = await browser.get(f"{review['url']}/history?item_id=default")
+        history = f"{base}/history?item_id=default"
+        assert (await browser.get(base)).status_code == 403
+        assert (await browser.get(history)).status_code == 403
+        assert (await browser.post(f"{base}/item/default")).status_code == 403
+        assert (await browser.get(review["url"])).status_code == 303
+        page = await browser.get(history)
         assert page.status_code == 200 and TITLE in page.text
+
+
+async def test_untrusted_blob_ingest_cannot_set_or_change_sensitivity(blob_agent):
+    harness, root, _ = blob_agent
+    path = make_pdf(root / "untrusted.pdf")
+    put = {**REGISTRATION, "content_b64": base64.b64encode(path.read_bytes()).decode(), "sensitivity": "public"}
+    denied = await harness.call("blob_put", {**REGISTRATION, "path": str(path), "sensitivity": "public"}, origin="mcp")
+    assert denied["error"]["code"] == "forbidden"
+    first = await harness.call("blob_put", put, origin="mcp")
+    ref = {"blob_id": first["blob_id"]}
+
+    async def sensitivity():
+        return (await harness.call("blob_metadata", ref))["sensitivity"]
+
+    assert await sensitivity() == "private"
+    link = {**REGISTRATION, **ref, "project": "linked"}
+    denied = await harness.call("blob_link", {**link, "sensitivity": "public"}, origin="gateway")
+    assert denied["error"]["code"] == "not_found"
+    await harness.call("blob_put", {**put, "project": "second"})
+    assert await sensitivity() == "private"
+    await harness.call("blob_set_sensitivity", {**ref, "sensitivity": "public", "reason": "Reviewed"})
+    assert (await harness.call("blob_put", {**put, "project": "third", "sensitivity": "private"}))["registration_created"]
+    assert (await harness.call("blob_link", {**link, "sensitivity": "private"}, origin="mcp"))["registration_created"]
+    assert await sensitivity() == "public"
+
+
+async def test_untrusted_display_does_not_fetch_or_register_artifacts(blob_agent, monkeypatch):
+    harness, _, _ = blob_agent
+    artifact = await harness.call("artifact_create", {
+        "kind": "note", "title": TITLE, "content": SECRET, "metadata": {"sensitivity": "private"},
+    })
+
+    async def forbidden_fetch(*args, **kwargs):
+        pytest.fail("untrusted display fetched private artifact content")
+
+    monkeypatch.setattr(harness.agent._backend, "get", forbidden_fetch)
+    denied = await harness.call("display", {"artifacts": [artifact["id"]], "origin": "operator"}, origin="gateway")
+    assert denied["error"]["code"] == "forbidden" and "url" not in denied
+
+
+@pytest.mark.parametrize(("skill", "args"), [
+    ("blob_gc", {"dry_run": False, "grace_seconds": 0}),
+    ("blob_unlink", {"document_id": "doc_example"}),
+    ("doc_publish_extraction", {"document_id": "doc_example", "pages": [{"page_no": 1, "text": "forged"}]}),
+    ("review_publish", {"items": [proposal("forged")]}),
+    ("artifact_reserve", {"kind": "note", "producer": "victim", "session_id": "session"}),
+    ("artifact_commit", {"id": "art_example", "content": "forged"}),
+    ("artifact_hold", {"id": "art_example", "holder": "victim", "reason": "forged"}),
+    ("artifact_release", {"id": "art_example", "holder": "victim"}),
+    ("artifact_holds", {"id": "art_example"}),
+    ("artifact_create", {"kind": "note", "title": TITLE, "content": SECRET, "idempotency_key": "victim"}),
+    ("store_maintenance", {"action": "sweep", "dry_run": False}),
+    ("artifact_migrate_from_bus", {"limit": 1}),
+])
+async def test_untrusted_cannot_use_store_authority_skills(blob_agent, skill, args):
+    harness, _, _ = blob_agent
+    result = await harness.call(skill, args, origin="mcp")
+    assert result["error"]["code"] == "forbidden"
+
+
+async def test_private_sources_cannot_be_queued_by_direct_selectors(distill, monkeypatch):
+    harness, _, root = distill
+    blob = await harness.call("blob_put", {
+        **REGISTRATION, "content_b64": base64.b64encode(make_pdf(root / "queue.pdf").read_bytes()).decode(),
+    })
+    await harness.call("doc_publish_extraction", {
+        "document_id": blob["document_id"], "extractor": "ocr", "extractor_version": "1", "model": "local",
+        "pages": [{"page_no": 1, "text": SECRET, "needs_review": False}],
+    })
+    artifact = await harness.call("artifact_create", {
+        "kind": "note", "title": TITLE, "content": SECRET, "metadata": {"source_blob": blob["blob_id"]},
+    })
+
+    def should_not_queue(*args):
+        pytest.fail("untrusted request queued private distill work")
+
+    monkeypatch.setattr(harness.agent, "_kick_distill_worker", should_not_queue)
+    for selector in ({"ids": [artifact["id"]]}, {"document_id": blob["document_id"]}, {"blob_id": blob["blob_id"]}):
+        result = await harness.call("distill_many", {"profile": "deed", **selector}, origin="mcp")
+        assert result["error"]["code"] == "not_found"
+    for skill, args in (("artifact_distill", {"id": artifact["id"]}), ("artifact_distill_many", {"ids": [artifact["id"]]})):
+        result = await harness.call(skill, args, origin="mcp")
+        assert result["error"]["code"] == "not_found"
+
+
+async def test_public_job_rechecks_privacy_before_running(distill, monkeypatch):
+    harness, local, root = distill
+    blob = await harness.call("blob_put", {
+        **REGISTRATION, "content_b64": base64.b64encode(make_pdf(root / "transition.pdf").read_bytes()).decode(),
+        "sensitivity": "public",
+    })
+    aid = (await harness.call("artifact_create", {
+        "kind": "note", "title": TITLE, "content": SECRET, "metadata": {"source_blob": blob["blob_id"]},
+    }))["id"]
+    with monkeypatch.context() as patch:
+        patch.setattr(harness.agent, "_kick_distill_worker", lambda: None)
+        queued = await harness.call("distill_many", {"profile": "deed", "ids": [aid]}, origin="mcp")
+        assert queued["items"] == 1
+    await harness.call("blob_set_sensitivity", {
+        "blob_id": blob["blob_id"], "sensitivity": "private", "reason": "Withdrawn",
+    })
+
+    def should_not_submit(_):
+        pytest.fail("untrusted job sent private content to inference")
+
+    dispatcher(monkeypatch, local, should_not_submit)
+    finished = asyncio.Event()
+    save = local.distill_job_finish
+
+    async def finish(item, result):
+        saved = await save(item, result)
+        finished.set()
+        return saved
+
+    monkeypatch.setattr(local, "distill_job_finish", finish)
+    harness.agent._kick_distill_worker()
+    await asyncio.wait_for(finished.wait(), timeout=2)
+    status = await harness.call("distill_status", queued)
+    assert status["items"][0]["error"]["code"] == "not_found"
+
+
+async def test_bus_only_backend_does_not_expose_unresolved_derived_artifact(blob_agent):
+    harness, _, _ = blob_agent
+    original = harness.agent._backend
+    derived = {"id": "art_derived", "kind": "note", "title": TITLE, "source_artifacts": ["art_source"]}
+
+    def bus(_):
+        return httpx.Response(200, json={"artifact": derived, "text": SECRET})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(bus)) as client:
+        harness.agent.set_backend(BusBackedArtifactStore("http://bus.invalid", client=client))
+        try:
+            args = {"id": derived["id"]}
+            assert (await harness.call("artifact_get", args))["text"] == SECRET
+            denied = await harness.call("artifact_get", args, origin="mcp")
+            assert denied["text"] is None and denied["redacted"] == "private"
+            assert_hidden(denied)
+        finally:
+            harness.agent.set_backend(original)

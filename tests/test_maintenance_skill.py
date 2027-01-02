@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from khonliang_bus import BaseAgent
-from khonliang_bus.testing import AgentTestHarness
+from tests.test_blob_core import StoreHarness
 
 from store.agent import StoreAgent
 from store.composite import CompositeArtifactBackend
@@ -25,7 +25,7 @@ def make_store(tmp_path, *, enforce=False, interval=None, backend="local"):
         + "  rules:\n    tool_result: {class: transient}\n",
         encoding="utf-8",
     )
-    return AgentTestHarness(StoreAgent, config_path=str(config))
+    return StoreHarness(StoreAgent, config_path=str(config))
 
 
 @pytest.mark.parametrize("enforce", [False, True])
@@ -86,10 +86,10 @@ async def test_schedule_runs_report_or_enforced_sweep(tmp_path, monkeypatch, enf
     agent = harness.agent
     completed = asyncio.Event()
     reports = []
-    handle = agent.handle_store_maintenance
+    maintain = agent._maintain
 
-    async def observe(args):
-        result = await handle(args)
+    async def observe(action, dry_run):
+        result = await maintain(action, dry_run)
         reports.append(result)
         completed.set()
         return result
@@ -102,7 +102,7 @@ async def test_schedule_runs_report_or_enforced_sweep(tmp_path, monkeypatch, enf
         artifact = await harness.call("artifact_create", {
             "kind": "tool_result", "title": "Out", "content": "body", "ttl": "2000-01-01T00:00:00Z",
         })
-        monkeypatch.setattr(agent, "handle_store_maintenance", observe)
+        monkeypatch.setattr(agent, "_maintain", observe)
         monkeypatch.setattr(BaseAgent, "start", wait_for_maintenance)
         await agent.start()
         assert agent._maintenance_task is None
