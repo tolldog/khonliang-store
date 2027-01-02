@@ -3,6 +3,7 @@ import base64
 import json
 import sqlite3
 from contextlib import closing
+from pathlib import Path
 
 import httpx
 import pytest
@@ -137,20 +138,24 @@ async def test_sensitivity_changes_are_attributed_append_only_and_live(blob_agen
     assert result["registrations"] == 1 and result["sensitivity"] == "private"
     location = await harness.call("blob_locate", {"document_id": blob["document_id"]}, origin="mcp")
     assert location["error"]["code"] == "forbidden"
+    assert location["path"] is None and location["url"] is None
+    assert not (db.parent / "blob_cache").exists()
     assert (await harness.call("blob_set_sensitivity", {**args, "project": "missing"}))["error"]["code"] == "not_found"
     assert (await harness.call("blob_set_sensitivity", {**args, "project": "library"}))["sensitivity"] == "public"
     location = await harness.call("blob_locate", {"blob_id": blob_id}, origin=None)
     assert location["sensitivity"] == "public"
-    assert location["path"] is None and "url" not in location
-    trusted_location = await harness.call("blob_locate", {"blob_id": blob_id})
+    original_bytes = (root / "secret.pdf").read_bytes()
+    assert Path(location["path"]).read_bytes() == original_bytes
     async with httpx.AsyncClient() as browser:
-        downloaded = await browser.get(trusted_location["url"])
-        assert downloaded.status_code == 200 and downloaded.content == (root / "secret.pdf").read_bytes()
+        downloaded = await browser.get(location["url"])
+        assert downloaded.status_code == 200 and downloaded.content == original_bytes
     assert (await harness.call("blob_metadata", {"blob_id": blob_id}, origin="mcp"))["registrations"][0]["title"] == TITLE
     assert (await harness.call("blob_thumbnail", {"blob_id": blob_id}, origin=None))["content_b64"]
     assert (await harness.call("artifact_get", {"id": art["id"]}, origin=None))["text"] == SECRET
     args.update(project=None, sensitivity="private", reason="withdrew approval")
     assert (await harness.call("blob_set_sensitivity", args))["registrations"] == 2
+    denied = await harness.call("blob_locate", {"blob_id": blob_id}, origin=None)
+    assert denied["error"]["code"] == "forbidden" and denied["path"] is None and denied["url"] is None
     assert (await harness.call("artifact_get", {"id": art["id"]}, origin="mcp"))["text"] is None
     assert (await harness.call("blob_unlink", {"document_id": sibling["document_id"]}, origin="mcp"))["error"]["code"] == "forbidden"
     with closing(sqlite3.connect(db)) as conn:
