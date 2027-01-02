@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
-from khonliang_bus.testing import AgentTestHarness
+from tests.test_blob_core import StoreHarness
 
 from store.agent import StoreAgent
 from store.artifacts import operator_import_signature
@@ -27,7 +27,7 @@ _TIME = "2026-04-01 00:00:00"
 @pytest_asyncio.fixture
 async def authority(tmp_path):
     local = LocalArtifactStore(str(tmp_path / "artifacts.db"))
-    harness = AgentTestHarness(StoreAgent)
+    harness = StoreHarness(StoreAgent)
     fallback = harness.agent.set_backend(local)
     try:
         yield harness, local

@@ -238,13 +238,13 @@ def _blob_skills() -> list[Skill]:
         **selector, "version_id": string, "extractor": required_string, "extractor_version": required_string,
     }
     specs = [
-        ("blob_put", "Register an image or PDF from exactly one allowed path, HTTP(S) URL or base64 body.",
+        ("blob_put", "Register an image or PDF. Path, URL and initial public sensitivity require a trusted origin.",
          {**registration, "path": string, "url": string, "content_b64": string}),
         ("blob_metadata", "Read blob media information, registrations and current extraction summaries.", identifier),
         ("blob_set_sensitivity", "Set blob registrations' sensitivity and record the reason (trusted origins only).",
          {**identifier, "sensitivity": {**required_string, "enum": ["public", "private"]},
           "reason": required_string, "project": string}),
-        ("blob_locate", "Materialize a verified local blob file by blob_id or document_id; optionally pin version_id.",
+        ("blob_locate", "Locate a blob by blob_id or document_id. Local paths and browser URLs require a trusted origin.",
          {**selector, "version_id": string}),
         ("blob_thumbnail", "Render one image or PDF page as a bounded JPEG.",
          {**identifier, "page": {"type": "integer", "default": 1}, "max_px": {"type": "integer", "default": 512}}),
@@ -252,7 +252,8 @@ def _blob_skills() -> list[Skill]:
          {"query": string, "project": string, "kind": string, "sensitivity": string, "mime": string,
           "metadata": obj, "cursor": string, "limit": {"type": "integer", "default": 20},
           "fuzzy": {"type": "boolean", "default": False, "description": "Allow OCR substitutions in plain-text terms."}}),
-        ("blob_link", "Register an additional document for existing blob bytes.", {**identifier, **registration}),
+        ("blob_link", "Register an additional document. Only a trusted origin may narrow blob sensitivity.",
+         {**identifier, **registration}),
         ("blob_unlink", "Remove one registration and its unheld versions.", {"document_id": required_string}),
         ("blob_gc", "Report or collect orphaned blobs past their grace period.",
          {"dry_run": {"type": "boolean", "default": True}, "grace_seconds": {"type": "integer", "default": 604800}}),
@@ -386,7 +387,7 @@ class StoreAgent(BaseAgent):
             blob_config = BlobConfig()
         self._blobs = BlobStore(blob_config)
         set_artifact_visibility(self._viewer_artifacts_are_public)
-        set_blob_provider(self._provide_blob, for_remote=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
+        set_blob_provider(self._provide_blob, public_only=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).
@@ -444,7 +445,9 @@ class StoreAgent(BaseAgent):
                     except TimeoutError:
                         pass
                     continue
-                result = await local.distill_typed(config, item["request"], queue="batch")
+                result = await local.distill_typed(
+                    config, item["request"], queue="batch", allow_private=item["allow_private"],
+                )
                 saved = await local.distill_job_finish(item, result)
             except Exception as exc:  # noqa: BLE001
                 # An unexpected error must not strand a known item or surface model data in logs.
@@ -483,7 +486,7 @@ class StoreAgent(BaseAgent):
                 pass
             if self._maintenance_stop.is_set():
                 return
-            report = await self.handle_store_maintenance({"action": action, "dry_run": not policy.enforce})
+            report = await self._maintain(action, not policy.enforce)
             if "error" in report:
                 logger.warning("scheduled Store maintenance failed: %s", report["error"]["message"])
             else:
@@ -843,7 +846,7 @@ class StoreAgent(BaseAgent):
             ),
             Skill(
                 "display",
-                "Open (or reuse) the in-process viewer and register "
+                "Open (or reuse) the in-process viewer from a trusted origin and register "
                 "the supplied artifacts as tabs. Returns the viewer URL "
                 "plus the new session_id and tab_ids. Renders by "
                 "content_type — markdown, JSON, graphviz, code, plain "
@@ -902,6 +905,8 @@ class StoreAgent(BaseAgent):
 
     @handler("review_publish")
     async def handle_review_publish(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "publishing review items requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return artifact_error("unavailable", "review requires a local Store backend")
@@ -909,7 +914,7 @@ class StoreAgent(BaseAgent):
         def publish():
             ledger = Ledger(lambda: self._blob_connection(local))
             try:
-                return {"items": ledger.publish(args.get("items"), allow_private=origin_is_trusted())}
+                return {"items": ledger.publish(args.get("items"))}
             except Stale as exc:
                 return {**artifact_error("stale", str(exc)), "current": exc.current}
 
@@ -948,6 +953,8 @@ class StoreAgent(BaseAgent):
 
     @handler("review_open")
     async def handle_review_open(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "opening the review site requires a trusted origin")
         local = self._local_authority()
         if local is None or not self._reviewer:
             return artifact_error("unavailable", "review requires a local backend and viewer.reviewer")
@@ -973,7 +980,7 @@ class StoreAgent(BaseAgent):
                 return artifact_error("unavailable", "could not bind the loopback review viewer")
             server.start()
             self._review_server = server
-        return {"url": f"{self._review_server.base_url}/review"}
+        return {"url": self._review_server.access_url("/review")}
 
     # -- artifact read skills ---------------------------------------------
     async def _with_sensitivity(self, result, redact):
@@ -1227,7 +1234,10 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_put")
     async def handle_blob_put(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.put, args, manages_connection=True)
+        trusted = origin_is_trusted()
+        if not trusted and (args.get("path") is not None or args.get("url") is not None):
+            return artifact_error("forbidden", "putting a blob by path or URL requires a trusted origin")
+        return await self._blob_call(self._blobs.put, {**args, "allow_private": trusted}, manages_connection=True)
 
     @handler("blob_set_sensitivity")
     async def handle_blob_set_sensitivity(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -1244,9 +1254,10 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_locate")
     async def handle_blob_locate(self, args: dict[str, Any]) -> dict[str, Any]:
-        result = await self._blob_call(self._blobs.locate, {**args, "allow_private": origin_is_trusted()},
+        trusted = origin_is_trusted()
+        result = await self._blob_call(self._blobs.locate, {**args, "allow_private": trusted},
                                        manages_connection=True)
-        if "error" not in result:
+        if trusted and "error" not in result:
             try:
                 result["url"] = await asyncio.to_thread(blob_url, result["blob_id"])
             except (OSError, RuntimeError):
@@ -1264,18 +1275,24 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_link")
     async def handle_blob_link(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.link, args)
+        return await self._blob_call(self._blobs.link, {**args, "allow_private": origin_is_trusted()})
 
     @handler("blob_unlink")
     async def handle_blob_unlink(self, args: dict[str, Any]) -> dict[str, Any]:
-        return await self._blob_call(self._blobs.unlink, {**args, "allow_private": origin_is_trusted()})
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "unlinking blobs requires a trusted origin")
+        return await self._blob_call(self._blobs.unlink, args)
 
     @handler("blob_gc")
     async def handle_blob_gc(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "blob garbage collection requires a trusted origin")
         return await self._blob_call(self._blobs.gc, args)
 
     @handler("doc_publish_extraction")
     async def handle_doc_publish_extraction(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "publishing document extractions requires a trusted origin")
         return await self._blob_call(self._blobs.publish, args)
 
     @handler("doc_extraction_get")
@@ -1286,6 +1303,10 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_create")
     async def handle_artifact_create(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted() and any(args.get(key) is not None for key in (
+            "id", "idempotency_key", "hold", "document",
+        )):
+            return artifact_error("forbidden", "artifact publication options require a trusted origin")
         kind = str(args.get("kind") or "").strip()
         if not kind:
             return artifact_error("invalid", "kind is required")
@@ -1384,6 +1405,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_reserve")
     async def handle_artifact_reserve(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "reserving artifacts requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
@@ -1400,6 +1423,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_commit")
     async def handle_artifact_commit(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "committing artifacts requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
@@ -1414,6 +1439,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_hold")
     async def handle_artifact_hold(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "placing artifact holds requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
@@ -1427,6 +1454,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_release")
     async def handle_artifact_release(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "releasing artifact holds requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
@@ -1437,6 +1466,8 @@ class StoreAgent(BaseAgent):
 
     @handler("artifact_holds")
     async def handle_artifact_holds(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "reading artifact holds requires a trusted origin")
         local = self._local_authority()
         if local is None:
             return _authority_unavailable()
@@ -1455,11 +1486,15 @@ class StoreAgent(BaseAgent):
             if profile not in (None, "brief"):
                 if self._distill_config is None:
                     return artifact_error("invalid", self._distill_config_error)
-                return await self._distill_response(await local.distill_typed(self._distill_config, args))
+                return await self._distill_response(await local.distill_typed(
+                    self._distill_config, args, allow_private=origin_is_trusted(),
+                ))
             aid = _required_string(args, "id")
             if any(args.get(key) is not None for key in ("document_id", "blob_id", "version_id", "page", "pages", "model")):
                 return artifact_error("invalid", "document, blob, page and model selectors require a typed profile")
-            return await self._distill_response(await local.distill(aid, **_distill_args(args, 4000)))
+            return await self._distill_response(await local.distill(
+                aid, allow_private=origin_is_trusted(), **_distill_args(args, 4000),
+            ))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
@@ -1501,7 +1536,9 @@ class StoreAgent(BaseAgent):
         if not isinstance(ids, list) or not ids or any(not isinstance(aid, str) or not aid for aid in ids):
             return artifact_error("invalid", "ids must be a nonempty array of artifact IDs")
         try:
-            return await self._distill_response(await local.distill_many(ids, **_distill_args(args, 8000)))
+            return await self._distill_response(await local.distill_many(
+                ids, allow_private=origin_is_trusted(), **_distill_args(args, 8000),
+            ))
         except ValueError as exc:
             return artifact_error("invalid", str(exc))
 
@@ -1524,12 +1561,17 @@ class StoreAgent(BaseAgent):
 
     @handler("store_maintenance")
     async def handle_store_maintenance(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "store maintenance requires a trusted origin")
         action = args.get("action", "report")
         dry_run = args.get("dry_run", True)
         if action not in ("report", "sweep", "backfill_registration_extractions"):
             return artifact_error("invalid", "action must be report, sweep, or backfill_registration_extractions")
         if type(dry_run) is not bool:
             return artifact_error("invalid", "dry_run must be a boolean")
+        return await self._maintain(action, dry_run)
+
+    async def _maintain(self, action: str, dry_run: bool) -> dict[str, Any]:
         if action == "backfill_registration_extractions":
             return await self._blob_call(self._blobs.backfill_registration_extractions, {"dry_run": dry_run},
                                          manages_connection=True)
@@ -1572,6 +1614,8 @@ class StoreAgent(BaseAgent):
         Requires the agent to have a write-capable local
         backend AND a bus fallback — i.e. ``backend=composite``.
         """
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "migrating artifacts requires a trusted origin")
         try:
             limit = _int_arg(args, "limit", 100)
             dry_run = _bool_arg(args, "dry_run", False)
@@ -1714,6 +1758,8 @@ class StoreAgent(BaseAgent):
 
     @handler("display")
     async def handle_display(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not origin_is_trusted():
+            return artifact_error("forbidden", "display requires a trusted origin")
         raw = args.get("artifacts")
         try:
             refs = _parse_artifact_refs(raw)
@@ -1825,8 +1871,11 @@ class StoreAgent(BaseAgent):
         artifact = payload.get("artifact")
         artifact_metadata = artifact.get("metadata") if isinstance(artifact, dict) else None
         if isinstance(artifact_metadata, dict):
-            meta = {**meta, **{key: artifact_metadata[key] for key in ("sensitivity", "source_blob")
-                              if key in artifact_metadata}}
+            meta = {**meta, **{key: artifact_metadata[key]
+                               for key in ("sensitivity", "source_blob", "document_id", "version_id")
+                               if key in artifact_metadata}}
+        if isinstance(artifact, dict) and artifact.get("source_artifacts"):
+            meta = {**meta, "source_artifacts": artifact["source_artifacts"]}
         content_type = (
             meta.get("content_type")
             or payload.get("content_type")

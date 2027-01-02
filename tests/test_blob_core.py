@@ -9,10 +9,9 @@ import time
 from contextlib import closing
 from io import BytesIO
 from pathlib import Path
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import urlopen
 
+import httpx
 import pymupdf
 import pytest
 import pytest_asyncio
@@ -245,20 +244,23 @@ async def test_private_viewer_request_rejects_before_cache_and_storage_errors_ar
         sock, (_, port) = get_request()
         return sock, ("192.0.2.10", port)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(http_server, "get_request", remote_peer)
+    artifact = await harness.call("artifact_create", {"title": "Viewer", "kind": "note", "content": "Preview"})
+    view = await harness.call("display", {"artifacts": [artifact["id"]]})
+    async with httpx.AsyncClient() as browser:
         for route in (url, url + "/thumb"):
-            with pytest.raises(HTTPError) as blocked:
-                urlopen(route, timeout=2)
-            assert blocked.value.code == 403
-    assert not (db.parent / "blob_cache").exists()
+            assert (await browser.get(route)).status_code == 403
+        assert not (db.parent / "blob_cache").exists()
+        assert (await browser.get(view["url"])).status_code == 200
+        with monkeypatch.context() as patch:
+            patch.setattr(http_server, "get_request", remote_peer)
+            for route in (url, url + "/thumb"):
+                assert (await browser.get(route)).status_code == 403
+        assert not (db.parent / "blob_cache").exists()
 
-    with closing(sqlite3.connect(db)) as conn:
-        pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
-    Path(pack).unlink()
-    with pytest.raises(HTTPError) as unavailable:
-        urlopen(url, timeout=2)
-    assert unavailable.value.code == 503
+        with closing(sqlite3.connect(db)) as conn:
+            pack, = conn.execute("SELECT path_or_uri FROM packs").fetchone()
+        Path(pack).unlink()
+        assert (await browser.get(url)).status_code == 503
 
 
 async def test_catalog_failure_removes_prepared_pack(blob_agent, monkeypatch):

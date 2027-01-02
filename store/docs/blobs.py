@@ -293,8 +293,9 @@ def _register(conn, digest, mime, fields, now, *, deduplicate_unlocated: bool = 
     if existing is not None:
         return existing[0], False
     conn.execute(
-        """UPDATE blobs SET orphaned_at = NULL, sensitivity = CASE WHEN ? = 'private' THEN 'private'
-           ELSE coalesce(sensitivity, 'public') END WHERE body_hash = ?""", (sensitivity, digest),
+        """UPDATE blobs SET orphaned_at = NULL, sensitivity = CASE
+               WHEN ? = 'private' THEN 'private' ELSE coalesce(sensitivity, ?) END WHERE body_hash = ?""",
+        (sensitivity, sensitivity, digest),
     )
     document_id, version_id = f"doc_{secrets.token_hex(12)}", f"ver_{secrets.token_hex(12)}"
     conn.execute(
@@ -428,8 +429,9 @@ class BlobStore:
         return {}
 
     def put(self, connection, *, project, owner, title, kind, path=None, url=None, content_b64=None,
-            source=None, sensitivity="private", metadata=None, source_locator=None):
-        fields = _registration(project, owner, title, kind, source, sensitivity, metadata, source_locator)
+            source=None, sensitivity="private", metadata=None, source_locator=None, allow_private=True):
+        fields = _registration(project, owner, title, kind, source, sensitivity if allow_private else "private",
+                               metadata, source_locator)
         with connection() as conn:
             database = _file_database(conn)
         if database is None:
@@ -456,12 +458,15 @@ class BlobStore:
                         prepared = prepare_file_pack(database.parent, staged, hasher, size)
                     now = time.time()
                     with connection() as conn, storage._write(conn):
-                        stored = conn.execute("SELECT media_json FROM blobs WHERE body_hash = ?", (digest,)).fetchone()
+                        stored = conn.execute(
+                            "SELECT media_json, sensitivity FROM blobs WHERE body_hash = ?", (digest,),
+                        ).fetchone()
                         if ((stored is None and prepared is None)
                                 or (stored is not None and stored[0] is None and inspected is None)):
                             # GC changed the catalog; stage whatever is now missing outside the lock.
                             continue
                         bytes_stored = stored is None
+                        effective = None if bytes_stored else stored[1]
                         if bytes_stored or stored[0] is None:
                             info, hashes = inspected
                             if conn.execute(
@@ -474,21 +479,23 @@ class BlobStore:
                                 if not Path(pack.path_or_uri).exists():
                                     restore_file_pack(pack, staged)
                                 storage.publish_pack(conn, pack, entries, now)
-                            if conn.execute(
-                                """SELECT 1 FROM retired_blob_sensitivity
-                                   WHERE body_hash = ? AND sensitivity = 'private'""", (digest,),
-                            ).fetchone():
-                                fields = (*fields[:5], "private", *fields[6:])
-                            conn.execute("DELETE FROM retired_blob_sensitivity WHERE body_hash = ?", (digest,))
-                            conn.execute("UPDATE blobs SET media_json = ?, sensitivity = NULL WHERE body_hash = ?",
-                                         (_json(info), digest))
+                            retired = conn.execute(
+                                "DELETE FROM retired_blob_sensitivity WHERE body_hash = ? RETURNING sensitivity",
+                                (digest,),
+                            ).fetchone()
+                            if retired is not None:
+                                effective = retired[0]
+                            conn.execute("UPDATE blobs SET media_json = ? WHERE body_hash = ?", (_json(info), digest))
                             conn.executemany("INSERT INTO blob_page_hashes(body_hash, page, dhash) VALUES (?, ?, ?)",
                                              ((digest, page, dhash) for page, dhash in enumerate(hashes, 1)))
                         else:
                             info = json.loads(stored[0])
-                            hashes = [row[0] for row in conn.execute(
-                                "SELECT dhash FROM blob_page_hashes WHERE body_hash = ?", (digest,),
-                            )]
+                            if allow_private:
+                                hashes = [row[0] for row in conn.execute(
+                                    "SELECT dhash FROM blob_page_hashes WHERE body_hash = ?", (digest,),
+                                )]
+                        if effective is not None and (not allow_private or effective == "private"):
+                            fields = (*fields[:5], effective, *fields[6:])
                         document_id, created = _register(conn, digest, info["mime"], fields, now)
                         break
             except BaseException:
@@ -503,7 +510,7 @@ class BlobStore:
                   "mime": info["mime"], "page_count": info["page_count"],
                   **{key: info[key] for key in ("width", "height") if info.get(key) is not None},
                   "registration_created": created, "bytes_stored": bytes_stored, "near_duplicates": []}
-        if hashes:
+        if allow_private and hashes:
             try:
                 with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as reader:
                     result["near_duplicates"] = _near_duplicates(reader, digest, hashes)
@@ -513,10 +520,15 @@ class BlobStore:
         return result
 
     def link(self, conn, *, blob_id, project, owner, title, kind, source=None,
-             sensitivity="private", metadata=None, source_locator=None):
-        fields = _registration(project, owner, title, kind, source, sensitivity, metadata, source_locator)
+             sensitivity=None, metadata=None, source_locator=None, allow_private=True):
         with storage._write(conn):
-            digest, _, info, _ = _lookup(conn, blob_id)
+            digest, _, info, effective = _lookup(conn, blob_id)
+            if not allow_private and effective != "public":
+                raise DocumentNotFound("blob not found")
+            if allow_private and sensitivity is not None and _str(sensitivity, "sensitivity") not in _SENSITIVITIES:
+                raise DocumentInvalid("sensitivity must be public or private")
+            label = "private" if allow_private and sensitivity == "private" else effective
+            fields = _registration(project, owner, title, kind, source, label, metadata, source_locator)
             document_id, created = _register(
                 conn, digest, json.loads(info)["mime"], fields, time.time(), deduplicate_unlocated=False,
             )
@@ -727,11 +739,16 @@ class BlobStore:
                 document_id, digest, *_ = self._target(conn, blob_id, document_id, version_id)
             blob_id = _blob_id(digest)
         ids = {"blob_id": blob_id, **({"document_id": document_id} if document_id is not None else {})}
-        try:
-            path, size, digest, mime, sensitivity = self.materialize(connection, blob_id, allow_private=allow_private)
-        except PermissionError:
-            return {**ids, **PRIVATE, **artifact_error("forbidden", "private blob"), "path": None, "url": None}
-        return {**ids, "path": str(path), "size": size, "sha256": digest, "mime": mime, "sensitivity": sensitivity}
+        if allow_private:
+            path, size, digest, mime, sensitivity = self.materialize(connection, blob_id)
+        else:
+            with connection() as conn:
+                digest, size, info, sensitivity = _lookup(conn, blob_id)
+            if sensitivity != "public":
+                return {**ids, **PRIVATE, **artifact_error("forbidden", "private blob"), "path": None, "url": None}
+            path, mime = None, json.loads(info)["mime"]
+        return {**ids, "path": str(path) if path is not None else None, "size": size, "sha256": digest,
+                "mime": mime, "sensitivity": sensitivity}
 
     def thumbnail(self, connection, *, blob_id, page=1, max_px=512, allow_private=True):
         page = _int(page, "page", 1)
@@ -751,17 +768,15 @@ class BlobStore:
         return _bounded({"mime": "image/jpeg", "content_b64": base64.b64encode(jpeg).decode("ascii"),
                          "width": width, "height": height, "page": page})
 
-    def unlink(self, conn, *, document_id, allow_private=True):
+    def unlink(self, conn, *, document_id):
         document_id = _str(document_id, "document_id", 128)
         with storage._write(conn):
             row = conn.execute(
-                "SELECT body_hash, sensitivity FROM blob_registrations WHERE document_id = ?", (document_id,),
+                "SELECT body_hash FROM blob_registrations WHERE document_id = ?", (document_id,),
             ).fetchone()
             if row is None:
                 raise DocumentNotFound("blob registration not found")
-            digest, sensitivity = row
-            if not allow_private and sensitivity == "private":
-                return artifact_error("forbidden", "private registration")
+            digest = row[0]
             if conn.execute(
                 "SELECT 1 FROM doc_version_holds JOIN doc_versions USING(version_id) WHERE document_id = ?",
                 (document_id,),
@@ -789,8 +804,7 @@ class BlobStore:
             remaining = conn.execute("SELECT count(*) FROM blob_registrations WHERE body_hash = ?", (digest,)).fetchone()[0]
             if not remaining:
                 conn.execute("UPDATE blobs SET orphaned_at = ? WHERE body_hash = ?", (orphaned_at, digest))
-            else:
-                self._refresh_sensitivity(conn, digest)
+            # Removing a private registration is not a declassification.
             return {"blob_id": _blob_id(digest), "document_id": document_id, "refcount": remaining}
 
     def gc(self, conn, *, dry_run=True, grace_seconds=604800):

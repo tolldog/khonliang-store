@@ -214,7 +214,7 @@ def test_search_serialized_budget_and_typed_errors(conn, storage):
 
 @pytest_asyncio.fixture
 async def agent(storage, tmp_path):
-    from khonliang_bus.testing import AgentTestHarness
+    from tests.test_blob_core import StoreHarness
     from store.agent import StoreAgent
     from store.local_store import LocalArtifactStore
 
@@ -229,7 +229,7 @@ async def agent(storage, tmp_path):
             return conn
 
     local = TestLocal(str(tmp_path / "artifacts.db"))
-    harness = AgentTestHarness(StoreAgent)
+    harness = StoreHarness(StoreAgent)
     fallback = harness.agent.set_backend(local)
     try:
         yield harness, local

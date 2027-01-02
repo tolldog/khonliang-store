@@ -26,11 +26,13 @@ import secrets
 import socket
 import threading
 from collections.abc import Callable
+from html import escape
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_address
 from pathlib import Path
 from shutil import copyfileobj
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from PIL import Image
@@ -45,6 +47,10 @@ if TYPE_CHECKING:
     from store.viewer.review_site import ReviewSite
 
 logger = logging.getLogger(__name__)
+
+_ACCESS_TOKEN = secrets.token_urlsafe(32)
+_ACCESS_TOKEN_BYTES = _ACCESS_TOKEN.encode()
+_ACCESS_COOKIE = "store_viewer_access"
 
 
 # Default Content-Security-Policy for non-page responses (healthz,
@@ -133,6 +139,10 @@ class ViewerServer:
     def base_url(self) -> str:
         return f"http://{self.public_host}:{self.port}"
 
+    def access_url(self, path: str) -> str:
+        """Return a browser entry URL for a trusted display or review caller."""
+        return f"{self.base_url}{path}?access={_ACCESS_TOKEN}"
+
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
@@ -176,14 +186,10 @@ def set_artifact_visibility(check: Callable[[tuple[Tab, ...]], bool]) -> None:
     _ARTIFACTS_ARE_PUBLIC = check
 
 
-def set_blob_provider(fn: _BlobProvider, *, for_remote: _BlobProvider | None = None) -> None:
-    """Register (path, MIME type, sensitivity) providers for blob HTTP requests.
-
-    An optional remote provider can reject private blobs with PermissionError
-    before creating a cache file. The server still checks returned sensitivity.
-    """
+def set_blob_provider(fn: _BlobProvider, *, public_only: _BlobProvider) -> None:
+    """Register blob providers, rejecting private blobs before public cache writes."""
     global _BLOB_PROVIDER
-    _BLOB_PROVIDER = (fn, for_remote if for_remote is not None else fn)
+    _BLOB_PROVIDER = (fn, public_only)
 
 
 def blob_url(blob_id: str) -> str:
@@ -335,34 +341,59 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
     registry = server.registry
 
     class _Handler(BaseHTTPRequestHandler):
-        # Quieter default logging — write through our logger, not
-        # straight to stderr.
-        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A003
-            logger.debug("viewer http: " + fmt, *args)
+        def log_message(self, fmt: str, *args: object) -> None:
+            # http.server includes the raw request line, which may carry access.
+            pass
 
-        def _allow_review_host(self) -> bool:
-            if server.review is None:
+        def _allow_host(self) -> bool:
+            hosts = {server.host, server.public_host}
+            if server.host == "0.0.0.0":
+                hosts.add("127.0.0.1")
+            # Reject DNS rebinding; review also checks the socket peer, not XFF.
+            if (self.headers.get("Host") in {f"{host}:{server.port}" for host in hosts}
+                    and (server.review is None or ip_address(self.client_address[0]).is_loopback)):
                 return True
-            # Reject browser requests via DNS aliases, even when the alias
-            # resolves to loopback (DNS rebinding). Trust socket peer, not XFF.
-            if (self.headers.get("Host") == f"{server.host}:{server.port}"
-                    and ip_address(self.client_address[0]).is_loopback):
+            self._send(403, "text/plain; charset=utf-8", b"forbidden")
+            return False
+
+        def _bootstrap_access(self, parsed) -> bool:
+            try:
+                values = parse_qs(parsed.query, max_num_fields=20).get("access")
+            except ValueError:
+                return False
+            if not values or len(values) != 1 or not secrets.compare_digest(values[0].encode(), _ACCESS_TOKEN_BYTES):
+                return False
+            # A same-site navigation sends the Strict cookie even when a user
+            # opened the entry URL from another site. An HTTP redirect would not.
+            target = escape(parsed.path, quote=True)
+            page = (f'<!doctype html><meta charset="utf-8"><title>Opening Store</title>'
+                    f'<meta http-equiv="refresh" content="0;url={target}"><a href="{target}">Continue</a>')
+            self._send(200, "text/html; charset=utf-8", page.encode(), headers={
+                "Set-Cookie": f"{_ACCESS_COOKIE}={_ACCESS_TOKEN}; Path=/; HttpOnly; SameSite=Strict",
+            })
+            return True
+
+        def _has_access_cookie(self) -> bool:
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+            except CookieError:
+                return False
+            cookie = cookies.get(_ACCESS_COOKIE)
+            return cookie is not None and secrets.compare_digest(cookie.value.encode(), _ACCESS_TOKEN_BYTES)
+
+        def _allow_access(self) -> bool:
+            if self._has_access_cookie():
                 return True
-            self._send(403, "text/plain; charset=utf-8", b"review requires loopback")
+            self._send(403, "text/plain; charset=utf-8", b"forbidden")
             return False
 
         def do_GET(self) -> None:  # noqa: N802 — http.server convention
-            if not self._allow_review_host():
+            if not self._allow_host():
                 return
             parsed = urlparse(self.path)
             parts = [p for p in parsed.path.split("/") if p]
-            if server.review is not None and parts[:1] == ["review"]:
-                server.review.get(self, parts, parsed.query)
-                return
-            if len(parts) == 2 and parts[0] == "view":
-                self._serve_session(parts[1])
-                return
-            if len(parts) == 1 and parts[0] == "healthz":
+            if parts == ["healthz"]:
                 self._send(200, "text/plain; charset=utf-8", b"ok")
                 return
             if len(parts) == 2 and parts[0] == "blob":
@@ -371,12 +402,24 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             if len(parts) == 3 and parts[0] == "blob" and parts[2] == "thumb":
                 self._serve_blob(unquote(parts[1]), thumb_query=parsed.query)
                 return
+            review = server.review is not None and parts[:1] == ["review"]
+            view = len(parts) == 2 and parts[0] == "view"
+            bootstrap = ((review and parsed.path == "/review")
+                         or (view and parsed.path == f"/view/{parts[1]}"))
+            if (bootstrap and self._bootstrap_access(parsed)) or not self._allow_access():
+                return
+            if review:
+                server.review.get(self, parts, parsed.query)
+                return
+            if view:
+                self._serve_session(parts[1])
+                return
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         def do_POST(self) -> None:  # noqa: N802
-            if not self._allow_review_host():
-                return
             parsed = urlparse(self.path)
+            if not self._allow_host() or not self._allow_access():
+                return
             parts = [p for p in parsed.path.split("/") if p]
             if server.review is not None and parts[:1] == ["review"]:
                 server.review.post(self, parts, parsed.query)
@@ -384,9 +427,9 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self._send(404, "text/plain; charset=utf-8", b"not found")
 
         def do_DELETE(self) -> None:  # noqa: N802
-            if not self._allow_review_host():
-                return
             parsed = urlparse(self.path)
+            if not self._allow_host() or not self._allow_access():
+                return
             parts = [p for p in parsed.path.split("/") if p]
             # DELETE /view/<session>/tab/<tab_id>
             if (
@@ -417,9 +460,9 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
         def _serve_blob(self, blob_id: str, *, thumb_query: str | None = None) -> None:
             providers = _BLOB_PROVIDER
             # Check the socket peer, not user-controlled forwarding headers.
-            local = ip_address(self.client_address[0]).is_loopback
+            authorized = ip_address(self.client_address[0]).is_loopback and self._has_access_cookie()
             try:
-                blob = providers[0 if local else 1](blob_id) if providers is not None else None
+                blob = providers[0 if authorized else 1](blob_id) if providers is not None else None
             except PermissionError:
                 self._send(403, "text/plain; charset=utf-8", b"forbidden")
                 return
@@ -431,7 +474,7 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
                 self._send(404, "text/plain; charset=utf-8", b"unknown blob")
                 return
             path, mime, sensitivity = blob
-            if sensitivity != "public" and not local:
+            if sensitivity != "public" and not authorized:
                 self._send(403, "text/plain; charset=utf-8", b"forbidden")
                 return
             if thumb_query is not None:
@@ -518,8 +561,7 @@ def _make_handler(server: ViewerServer) -> type[BaseHTTPRequestHandler]:
             self.send_header("Content-Length", str(size))
             self.send_header("Content-Security-Policy", csp or _CSP_HEADER)
             self.send_header("X-Content-Type-Options", "nosniff")
-            # session_id is the only guard on the URL — Referer
-            # would leak it on every external link click.
+            # Do not send viewer URLs to external sites in Referer headers.
             default_headers = {"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
             # Sessions are documented as ephemeral; ensure the
             # browser doesn't keep a copy after the user closes

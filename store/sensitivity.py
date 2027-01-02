@@ -112,12 +112,20 @@ def private_source_sql(kind_sql, id_sql):
 
 
 def artifact_is_private(artifact, policy=None):
-    metadata = artifact.get("metadata")
-    source_blob = metadata.get("source_blob") if isinstance(metadata, dict) else None
-    if policy is not None and policy.private(artifact_id=artifact.get("id"), blob_id=source_blob):
+    metadata = artifact.get("metadata") or {}
+    if not isinstance(metadata, dict):
+        metadata = {}
+    source_blob = metadata.get("source_blob")
+    document_id, version_id = metadata.get("document_id"), metadata.get("version_id")
+    sources = artifact.get("source_artifacts") or metadata.get("source_artifacts")
+    if policy is None:
+        # The bus-only backend has no Store catalog to resolve inherited privacy.
+        return bool(metadata.get("sensitivity") == "private" or source_blob or document_id or version_id or sources)
+    if policy.private(artifact_id=artifact.get("id"), blob_id=source_blob, document_id=document_id, version_id=version_id):
         return True
-    return (isinstance(metadata, dict) and metadata.get("sensitivity") == "private"
-            and (policy is None or not policy.public_blob(source_blob)))
+    if isinstance(sources, list) and any(policy.private(artifact_id=source) for source in sources):
+        return True
+    return metadata.get("sensitivity") == "private" and not policy.public_blob(source_blob)
 
 
 def private_view(item, *, keep=(), hide=()):
