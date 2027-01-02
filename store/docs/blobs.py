@@ -739,15 +739,11 @@ class BlobStore:
                 document_id, digest, *_ = self._target(conn, blob_id, document_id, version_id)
             blob_id = _blob_id(digest)
         ids = {"blob_id": blob_id, **({"document_id": document_id} if document_id is not None else {})}
-        if allow_private:
-            path, size, digest, mime, sensitivity = self.materialize(connection, blob_id)
-        else:
-            with connection() as conn:
-                digest, size, info, sensitivity = _lookup(conn, blob_id)
-            if sensitivity != "public":
-                return {**ids, **PRIVATE, **artifact_error("forbidden", "private blob"), "path": None, "url": None}
-            path, mime = None, json.loads(info)["mime"]
-        return {**ids, "path": str(path) if path is not None else None, "size": size, "sha256": digest,
+        try:
+            path, size, digest, mime, sensitivity = self.materialize(connection, blob_id, allow_private=allow_private)
+        except PermissionError:
+            return {**ids, **PRIVATE, **artifact_error("forbidden", "private blob"), "path": None, "url": None}
+        return {**ids, "path": str(path), "size": size, "sha256": digest,
                 "mime": mime, "sensitivity": sensitivity}
 
     def thumbnail(self, connection, *, blob_id, page=1, max_px=512, allow_private=True):

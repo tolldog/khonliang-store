@@ -244,7 +244,7 @@ def _blob_skills() -> list[Skill]:
         ("blob_set_sensitivity", "Set blob registrations' sensitivity and record the reason (trusted origins only).",
          {**identifier, "sensitivity": {**required_string, "enum": ["public", "private"]},
           "reason": required_string, "project": string}),
-        ("blob_locate", "Locate a blob by blob_id or document_id. Local paths and browser URLs require a trusted origin.",
+        ("blob_locate", "Get a blob's local path and browser URL. Private blobs require a trusted origin.",
          {**selector, "version_id": string}),
         ("blob_thumbnail", "Render one image or PDF page as a bounded JPEG.",
          {**identifier, "page": {"type": "integer", "default": 1}, "max_px": {"type": "integer", "default": 512}}),
@@ -1254,10 +1254,9 @@ class StoreAgent(BaseAgent):
 
     @handler("blob_locate")
     async def handle_blob_locate(self, args: dict[str, Any]) -> dict[str, Any]:
-        trusted = origin_is_trusted()
-        result = await self._blob_call(self._blobs.locate, {**args, "allow_private": trusted},
+        result = await self._blob_call(self._blobs.locate, {**args, "allow_private": origin_is_trusted()},
                                        manages_connection=True)
-        if trusted and "error" not in result:
+        if "error" not in result:
             try:
                 result["url"] = await asyncio.to_thread(blob_url, result["blob_id"])
             except (OSError, RuntimeError):
