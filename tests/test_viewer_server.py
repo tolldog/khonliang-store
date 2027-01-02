@@ -8,6 +8,7 @@ on teardown.
 
 from __future__ import annotations
 
+from urllib.parse import urlsplit
 from urllib.request import urlopen
 
 import httpx
@@ -42,12 +43,17 @@ def test_get_session_renders_tab():
         ],
     )
     plain = result["url"].partition("?")[0]
-    with httpx.Client(follow_redirects=True) as browser:
+    with httpx.Client() as browser:
         assert browser.get(plain).status_code == 403
         assert browser.get(plain + "?access=wrong").status_code == 403
-        response = browser.get(result["url"])
-        assert str(response.url) == plain
-        assert response.headers["Referrer-Policy"] == "no-referrer"
+        entry = browser.get(result["url"], headers={"Sec-Fetch-Site": "cross-site"})
+        assert entry.status_code == 200 and "Location" not in entry.headers
+        assert f'<meta http-equiv="refresh" content="0;url={urlsplit(plain).path}">' in entry.text
+        assert str(result["url"]).partition("?")[2] not in entry.text
+        assert "; Path=/; HttpOnly; SameSite=Strict" in entry.headers["Set-Cookie"]
+        assert entry.headers["Referrer-Policy"] == "no-referrer"
+        assert "# Hello" not in entry.text
+        response = browser.get(plain)
         assert browser.get(plain, headers={"Host": "untrusted.invalid"}).status_code == 403
     assert response.status_code == 200
     body = response.text
@@ -66,9 +72,10 @@ def test_get_session_renders_tab():
 def test_unknown_session_returns_404():
     server = _start_localhost_viewer()
     path = "/view/does-not-exist"
-    with httpx.Client(follow_redirects=True) as browser:
+    with httpx.Client() as browser:
         assert browser.get(server.base_url + path).status_code == 403
-        assert browser.get(server.access_url(path)).status_code == 404
+        assert browser.get(server.access_url(path)).status_code == 200
+        assert browser.get(server.base_url + path).status_code == 404
 
 
 @pytest.mark.parametrize("host", [None, "", "   "])
@@ -100,7 +107,7 @@ def test_delete_tab_drops_only_that_tab():
     server = viewer_server._SERVER
     assert server is not None
     drop_url = f"{server.base_url}/view/{result['session_id']}/tab/{result['tab_ids'][0]}"
-    with httpx.Client(follow_redirects=True) as browser:
+    with httpx.Client() as browser:
         assert browser.delete(drop_url).status_code == 403
         assert browser.get(result["url"]).status_code == 200
         assert browser.delete(drop_url).status_code == 204
@@ -125,7 +132,7 @@ def test_delete_session_drops_session():
     )
     server = viewer_server._SERVER
     assert server is not None
-    with httpx.Client(follow_redirects=True) as browser:
+    with httpx.Client() as browser:
         url = f"{server.base_url}/view/{result['session_id']}"
         assert browser.delete(url).status_code == 403
         assert browser.get(result["url"]).status_code == 200

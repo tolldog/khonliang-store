@@ -293,8 +293,9 @@ def _register(conn, digest, mime, fields, now, *, deduplicate_unlocated: bool = 
     if existing is not None:
         return existing[0], False
     conn.execute(
-        "UPDATE blobs SET orphaned_at = NULL, sensitivity = coalesce(sensitivity, ?) WHERE body_hash = ?",
-        (sensitivity, digest),
+        """UPDATE blobs SET orphaned_at = NULL, sensitivity = CASE
+               WHEN ? = 'private' THEN 'private' ELSE coalesce(sensitivity, ?) END WHERE body_hash = ?""",
+        (sensitivity, sensitivity, digest),
     )
     document_id, version_id = f"doc_{secrets.token_hex(12)}", f"ver_{secrets.token_hex(12)}"
     conn.execute(
@@ -465,6 +466,7 @@ class BlobStore:
                             # GC changed the catalog; stage whatever is now missing outside the lock.
                             continue
                         bytes_stored = stored is None
+                        effective = None if bytes_stored else stored[1]
                         if bytes_stored or stored[0] is None:
                             info, hashes = inspected
                             if conn.execute(
@@ -482,7 +484,7 @@ class BlobStore:
                                 (digest,),
                             ).fetchone()
                             if retired is not None:
-                                fields = (*fields[:5], retired[0], *fields[6:])
+                                effective = retired[0]
                             conn.execute("UPDATE blobs SET media_json = ? WHERE body_hash = ?", (_json(info), digest))
                             conn.executemany("INSERT INTO blob_page_hashes(body_hash, page, dhash) VALUES (?, ?, ?)",
                                              ((digest, page, dhash) for page, dhash in enumerate(hashes, 1)))
@@ -492,8 +494,8 @@ class BlobStore:
                                 hashes = [row[0] for row in conn.execute(
                                     "SELECT dhash FROM blob_page_hashes WHERE body_hash = ?", (digest,),
                                 )]
-                        if stored is not None and stored[1] is not None:
-                            fields = (*fields[:5], stored[1], *fields[6:])
+                        if effective is not None and (not allow_private or effective == "private"):
+                            fields = (*fields[:5], effective, *fields[6:])
                         document_id, created = _register(conn, digest, info["mime"], fields, now)
                         break
             except BaseException:
@@ -525,7 +527,8 @@ class BlobStore:
                 raise DocumentNotFound("blob not found")
             if allow_private and sensitivity is not None and _str(sensitivity, "sensitivity") not in _SENSITIVITIES:
                 raise DocumentInvalid("sensitivity must be public or private")
-            fields = _registration(project, owner, title, kind, source, effective, metadata, source_locator)
+            label = "private" if allow_private and sensitivity == "private" else effective
+            fields = _registration(project, owner, title, kind, source, label, metadata, source_locator)
             document_id, created = _register(
                 conn, digest, json.loads(info)["mime"], fields, time.time(), deduplicate_unlocated=False,
             )

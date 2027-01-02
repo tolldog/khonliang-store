@@ -252,7 +252,8 @@ def _blob_skills() -> list[Skill]:
          {"query": string, "project": string, "kind": string, "sensitivity": string, "mime": string,
           "metadata": obj, "cursor": string, "limit": {"type": "integer", "default": 20},
           "fuzzy": {"type": "boolean", "default": False, "description": "Allow OCR substitutions in plain-text terms."}}),
-        ("blob_link", "Register an additional document with the blob's existing sensitivity.", {**identifier, **registration}),
+        ("blob_link", "Register an additional document. Only a trusted origin may narrow blob sensitivity.",
+         {**identifier, **registration}),
         ("blob_unlink", "Remove one registration and its unheld versions.", {"document_id": required_string}),
         ("blob_gc", "Report or collect orphaned blobs past their grace period.",
          {"dry_run": {"type": "boolean", "default": True}, "grace_seconds": {"type": "integer", "default": 604800}}),
@@ -386,7 +387,7 @@ class StoreAgent(BaseAgent):
             blob_config = BlobConfig()
         self._blobs = BlobStore(blob_config)
         set_artifact_visibility(self._viewer_artifacts_are_public)
-        set_blob_provider(self._provide_blob, for_remote=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
+        set_blob_provider(self._provide_blob, public_only=lambda blob_id: self._provide_blob(blob_id, allow_private=False))
 
     def set_backend(self, backend: ArtifactBackend) -> ArtifactBackend:
         """Override the backend (tests + future Phase-4 swap).

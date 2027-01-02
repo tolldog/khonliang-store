@@ -71,8 +71,8 @@ async def test_publish_open_and_builtin_ocr_edit(blob_agent):
     assert with_text["items"][0]["fields"] == {"text": text}
     entry = (await harness.call("review_open", {}))["url"]
     async with httpx.AsyncClient() as browser:
-        queue = await browser.get(entry, follow_redirects=True)
-        base = str(queue.url)
+        assert (await browser.get(entry)).status_code == 200
+        base = entry.partition("?")[0]
         href = f"{base}/item/{item['item_id']}"
         shown = await browser.get(href)
         assert shown.status_code == 200 and "<mark " in shown.text and ">Stane</mark>" in shown.text
@@ -120,8 +120,8 @@ def test_browser_session_csrf_stale_replay_and_no_external_assets(ledger):
         with httpx.Client(base_url=server.base_url) as browser, httpx.Client(base_url=server.base_url) as other:
             route = "/review/item/fake-1"
             entry = server.access_url("/review")
-            assert browser.get(entry).status_code == 303
-            assert other.get(entry).status_code == 303
+            assert browser.get(entry).status_code == 200
+            assert other.get(entry).status_code == 200
             queue = browser.get("/review?owner_agent=fake-owner&kind=person&band=low")
             assert 'fake-1' in queue.text and '/review/item/high' not in queue.text
             page = browser.get(route)
@@ -205,7 +205,7 @@ async def test_delivery_backoff_stale_and_permanent_manual_retry(ledger):
     server.start()
     try:
         async with httpx.AsyncClient(base_url=server.base_url) as browser:
-            assert (await browser.get(server.access_url("/review"))).status_code == 303
+            assert (await browser.get(server.access_url("/review"))).status_code == 200
             item = await browser.get("/review/item/fake-1")
             history = await browser.get("/review/history?item_id=fake-1")
             assert "catalog locked" in item.text and "catalog locked" in history.text

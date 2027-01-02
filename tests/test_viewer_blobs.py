@@ -23,7 +23,14 @@ def blobs(tmp_path):
         blob_id: (path, "image/png", "private"),
         public_id: (path, "image/png", "public"),
     }
-    viewer_server.set_blob_provider(records.get)
+
+    def public_only(requested):
+        record = records.get(requested)
+        if record is not None and record[2] != "public":
+            raise PermissionError
+        return record
+
+    viewer_server.set_blob_provider(records.get, public_only=public_only)
     try:
         yield blob_id, public_id, path
     finally:
@@ -37,6 +44,19 @@ def browser(blobs):
     with opener.open(entry["url"], timeout=2) as response:
         assert response.status == 200
     return opener
+
+
+def test_public_blob_urls_work_without_viewer_access_cookie(blobs):
+    _, public, path = blobs
+    url = viewer_server.blob_url(public)
+    with urlopen(url, timeout=2) as response:
+        assert response.read() == path.read_bytes()
+        assert "Set-Cookie" not in response.headers
+    with urlopen(f"{url}/thumb", timeout=2) as response:
+        assert response.headers.get_content_type() == "image/jpeg"
+    with pytest.raises(HTTPError) as rejected:
+        urlopen(Request(url, headers={"Host": "untrusted.invalid"}), timeout=2)
+    assert rejected.value.code == 403
 
 
 def test_blob_routes_allow_loopback_and_validate_thumbnail_options(blobs, browser, monkeypatch):
@@ -76,7 +96,8 @@ def test_blob_url_decodes_id_and_corrupt_pdf_thumbnail_returns_400(blobs, browse
     path = tmp_path / "broken.pdf"
     data = b"%PDF-1.7\nnot a PDF document"
     path.write_bytes(data)
-    viewer_server.set_blob_provider({blob_id: (path, "application/pdf", "public")}.get)
+    provider = {blob_id: (path, "application/pdf", "public")}.get
+    viewer_server.set_blob_provider(provider, public_only=provider)
     url = viewer_server.blob_url(blob_id)
 
     with browser.open(url, timeout=2) as response:

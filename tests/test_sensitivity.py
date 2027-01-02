@@ -142,6 +142,10 @@ async def test_sensitivity_changes_are_attributed_append_only_and_live(blob_agen
     location = await harness.call("blob_locate", {"blob_id": blob_id}, origin=None)
     assert location["sensitivity"] == "public"
     assert location["path"] is None and "url" not in location
+    trusted_location = await harness.call("blob_locate", {"blob_id": blob_id})
+    async with httpx.AsyncClient() as browser:
+        downloaded = await browser.get(trusted_location["url"])
+        assert downloaded.status_code == 200 and downloaded.content == (root / "secret.pdf").read_bytes()
     assert (await harness.call("blob_metadata", {"blob_id": blob_id}, origin="mcp"))["registrations"][0]["title"] == TITLE
     assert (await harness.call("blob_thumbnail", {"blob_id": blob_id}, origin=None))["content_b64"]
     assert (await harness.call("artifact_get", {"id": art["id"]}, origin=None))["text"] == SECRET
@@ -192,14 +196,16 @@ async def test_display_rechecks_private_policy_for_non_loopback_peers(blob_agent
         sock, (_, port) = get_request()
         return sock, ("192.0.2.10", port)
 
-    async with httpx.AsyncClient(follow_redirects=True) as browser:
+    async with httpx.AsyncClient() as browser:
+        url = view["url"].partition("?")[0]
+        assert (await browser.get(view["url"])).status_code == 200
         with monkeypatch.context() as patch:
             patch.setattr(http_server, "get_request", remote_peer)
-            assert SECRET in (await browser.get(view["url"])).text
+            assert SECRET in (await browser.get(url)).text
             await harness.call("blob_set_sensitivity", {**toggle, "sensitivity": "private"})
-            denied = await browser.get(view["url"])
+            denied = await browser.get(url)
             assert denied.status_code == 403 and SECRET not in denied.text
-        assert SECRET in (await browser.get(view["url"])).text
+        assert SECRET in (await browser.get(url)).text
 
 
 async def test_composite_bus_only_private_metadata_blocks_remote_view_and_grep(blob_agent, monkeypatch):
@@ -245,12 +251,14 @@ async def test_composite_bus_only_private_metadata_blocks_remote_view_and_grep(b
                 sock, (_, port) = get_request()
                 return sock, ("192.0.2.10", port)
 
-            async with httpx.AsyncClient(follow_redirects=True) as browser:
+            async with httpx.AsyncClient() as browser:
+                url = view["url"].partition("?")[0]
+                assert (await browser.get(view["url"])).status_code == 200
                 with monkeypatch.context() as patch:
                     patch.setattr(http_server, "get_request", remote_peer)
-                    denied = await browser.get(view["url"])
+                    denied = await browser.get(url)
                     assert denied.status_code == 403 and SECRET not in denied.text
-                assert SECRET in (await browser.get(view["url"])).text
+                assert SECRET in (await browser.get(url)).text
         finally:
             harness.agent.set_backend(original)
 
@@ -397,7 +405,8 @@ async def test_review_queue_and_verdicts_redact_inherited_and_default_private_it
         assert (await browser.get(base)).status_code == 403
         assert (await browser.get(history)).status_code == 403
         assert (await browser.post(f"{base}/item/default")).status_code == 403
-        assert (await browser.get(review["url"])).status_code == 303
+        entry = await browser.get(review["url"])
+        assert entry.status_code == 200 and '<meta http-equiv="refresh" content="0;url=/review">' in entry.text
         page = await browser.get(history)
         assert page.status_code == 200 and TITLE in page.text
 
@@ -421,9 +430,30 @@ async def test_untrusted_blob_ingest_cannot_set_or_change_sensitivity(blob_agent
     await harness.call("blob_put", {**put, "project": "second"})
     assert await sensitivity() == "private"
     await harness.call("blob_set_sensitivity", {**ref, "sensitivity": "public", "reason": "Reviewed"})
-    assert (await harness.call("blob_put", {**put, "project": "third", "sensitivity": "private"}))["registration_created"]
+    assert (await harness.call("blob_put", {**put, "project": "untrusted", "sensitivity": "private"},
+                               origin="mcp"))["registration_created"]
     assert (await harness.call("blob_link", {**link, "sensitivity": "private"}, origin="mcp"))["registration_created"]
     assert await sensitivity() == "public"
+    assert (await harness.call("blob_put", {**put, "project": "third", "sensitivity": "private"}))["registration_created"]
+    assert await sensitivity() == "private"
+
+
+@pytest.mark.parametrize("skill", ["blob_put", "blob_link"])
+async def test_trusted_private_registration_hides_metadata_of_previously_public_blob(blob_agent, skill):
+    harness, root, _ = blob_agent
+    put = {**REGISTRATION, "path": str(make_pdf(root / "public-first.pdf")), "sensitivity": "public"}
+    original = await harness.call("blob_put", put)
+    ref = {"blob_id": original["blob_id"]}
+    private = await harness.call(skill, {
+        **(put if skill == "blob_put" else REGISTRATION | ref),
+        "project": "restricted", "title": TITLE, "metadata": {"note": SECRET}, "sensitivity": "private",
+    })
+    assert private["registration_created"]
+    meta = await harness.call("blob_metadata", ref, origin="mcp")
+    assert meta["sensitivity"] == "private"
+    registration = next(row for row in meta["registrations"] if row["document_id"] == private["document_id"])
+    assert registration["title"] is None and registration["metadata"] is None
+    assert_hidden(meta)
 
 
 async def test_untrusted_display_does_not_fetch_or_register_artifacts(blob_agent, monkeypatch):
